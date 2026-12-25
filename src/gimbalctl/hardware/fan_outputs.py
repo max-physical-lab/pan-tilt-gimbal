@@ -354,7 +354,7 @@ class HardwarePwmFanOutput:
 
 
 class NidecFanOutput:
-    """The fans' 10 Hz open-drain PWM input plus the Q3 power cutoff for both Nidec fans, gated separately."""
+    """The fans' 10 Hz open-drain PWM input plus the Q3 power cutoff for both Nidec fans; the controller sets the two together."""
 
     driver = "linux_pwm_sysfs"
     variable_speed = True

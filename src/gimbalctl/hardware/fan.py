@@ -500,9 +500,22 @@ class NidecFanController(CoolingLoop):
 
     def _apply_duty_locked(self, duty: int) -> None:
         super()._apply_duty_locked(duty)
-        # Manual duty leaves Q3 as it is.
-        if self._mode != "manual" and self._nidec_output is not None:
-            self._nidec_output.set_power_enabled(self._desired_duty > 0)
+        self._gate_locked(self._desired_duty > 0)
+
+    def _apply_pwm_duty_ns_locked(self, duty_ns: int) -> None:
+        super()._apply_pwm_duty_ns_locked(duty_ns)
+        if self._output_error is None:
+            self._gate_locked(duty_ns > 0)
+
+    def _gate_locked(self, on: bool) -> None:
+        """Q3 is on whenever a duty is asked for. A gate that does not answer is reported and must not end the loop's thread."""
+
+        if self._nidec_output is None:
+            return
+        try:
+            self._nidec_output.set_power_enabled(on)
+        except GpioError as exc:
+            self._output_error = str(exc)
 
     def status(self) -> dict[str, object]:
         status = super().status()

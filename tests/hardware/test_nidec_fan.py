@@ -109,7 +109,7 @@ class FakeControllerOutput:
         return duty_ns
 
 
-def test_q3_follows_the_curve_in_auto_and_manual_pwm_leaves_it_alone(tmp_path: Path) -> None:
+def test_q3_follows_the_duty_in_every_mode_and_a_dead_gate_is_reported(tmp_path: Path) -> None:
     events: list[str] = []
     pwm = FakePwm(events)
     gate = FakePowerGate(events, enabled=True)
@@ -126,10 +126,16 @@ def test_q3_follows_the_curve_in_auto_and_manual_pwm_leaves_it_alone(tmp_path: P
         assert gate.enabled is True and pwm.duty == 255
         events.clear()
         status = controller.set_manual_pwm_duty_ns(1)
-        assert events == ["pwm_ns:1"]
+        assert events == ["pwm_ns:1", "gpio21:on"]
         assert status["duty_percent"] == round(100 / PWM_PERIOD_NS, 6)
         controller.set_mode("off")
         assert gate.enabled is False
+        controller.set_manual_pwm_duty_ns(PWM_PERIOD_NS // 2)  # from rest: without the gate the fan has no power
+        assert gate.enabled is True
+        controller.set_manual_pwm_duty_ns(0)
+        assert gate.enabled is False
+        gate.set = lambda enabled: gate.read()  # type: ignore[method-assign]
+        assert "did not read back on" in str(controller.set_mode("on")["output_error"])
     finally:
         controller.close()
 

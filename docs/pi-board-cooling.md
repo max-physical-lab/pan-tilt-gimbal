@@ -19,13 +19,13 @@ GPIO 輸出與持久化設定。它不操作 GPIO17、馬達電源、CAN 或馬�
 共用 GPIO19（實體 Pin 35，藍線）的 10 Hz 開漏 PWM；GPIO21（實體 Pin 40，黃線）回讀風扇 A 的 FG，
 GPIO20（實體 Pin 38）回讀風扇 B 的 FG。GPIO26（實體 Pin 37）控制 Q3，切斷兩顆風扇共用的低側馬達電流回路。
 Q3 在紀錄中尚未裝配：裝上之前，風扇負極直接接 GND，GPIO26 的輸出切不斷風扇電源。
-GPIO19 是轉速命令，GPIO26 是低側主電流切斷閘，兩者可獨立設定並分開回報。風扇的負極必須和
+GPIO19 是轉速命令，GPIO26 是低側主電流切斷閘，由控制器一起設定。風扇的負極必須和
 Pi 的 GND 共地，否則 PWM 與 FG 都沒有共同參考。Q3 關閉時，風扇
 +12 V 正極及 PWM／FG 訊號線仍連接；這是中斷預期的馬達供電回流路徑，不代表四條線都
 完成電氣隔離或已有零漏電流的量測證明。
 
-- GPIO19 的 PWM 設定與 GPIO26 的 Q3 閘門是獨立控制。手動 PWM=0 不會改變 Q3；需用電源閘 API
-  明確開關 Q3。自動／全速模式會按目標輸出管理 Q3，停止模式先把 PWM 歸零再關閉 Q3。
+- Q3 在每種模式都跟著占空比：大於 0 就導通，等於 0 就先把 PWM 歸零再關閉。Q3 讀回不符時，狀態的
+  `output_error` 會說明。
 - PWM 週期是 100,000,000 ns（10 Hz）。實驗（歷史紀錄 `docs/measurements/2026-10-05-fan-pwm-ds18b20`）與
   現場實驗頁都顯示風扇的 PWM 輸入在 10 Hz 下占空比與 FG 近乎線性，約 12% 以下不轉；推挽的
   硬體 PWM 邊緣會串擾進 FG（讀到數千 Hz），所以速度命令維持開漏。底層 Linux PWM sysfs 使用
@@ -94,7 +94,7 @@ Q3（GPIO26，Pin 37）在 `pwm_wire` 下只作電源切斷閘。若風扇改為
 
 - `GET /api/cooling/{motor|host}/status`、`/stream`、`/history`：`motor` 是 Nidec 風扇（`signal: "power"`），`host` 是 Pi 風扇（`signal: "temperature"`）。
 - `POST /api/cooling/{motor|host}/mode`：`{"mode":"auto|full|stop"}`；馬達風扇 `stop` 會把 PWM 歸零並關閉 Q3。
-- `POST /api/cooling/{motor|host}/duty`：`{"duty_percent":0..100}` 手動占空比；不更動 Q3。
+- `POST /api/cooling/{motor|host}/duty`：`{"duty_percent":0..100}` 手動占空比；Q3 跟著占空比開關。
 - `POST /api/cooling/{motor|host}/settings`：儲存自動曲線（馬達曲線欄位見上）。
 - `GET /api/fan/release`：目前程序的 release ID 與載入檔案雜湊。
 
