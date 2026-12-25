@@ -3,9 +3,9 @@
 Two read paths feed one downstream pipeline. The legacy polling loop (52 Hz) reads data-ready
 registers. The FIFO loop drains the sensor's hardware FIFO in short batches at up to 1.66 kHz,
 reconstructs per-sample times from the sample count, and averages sets down to the operator-selected
-stream rate (`stream_hz`, default 52). Everything downstream (window summaries, SSE, experiment
-capture, release gates) sees that one stream; window sizes and thresholds follow it through
-`StreamTiming`. The full-rate sets are kept only in the short raw capture.
+stream rate (`stream_hz`, default 52). Everything downstream (window summaries, SSE, release
+gates) sees that one stream; window sizes and thresholds follow it through `StreamTiming`.
+The full-rate sets are kept only in the short raw capture.
 """
 
 from __future__ import annotations
@@ -50,11 +50,10 @@ HISTORY_COLUMNS = tuple(f"{signal}.{axis}" for signal in HISTORY_SIGNALS for axi
 MAX_HISTORY_POINTS = 1000
 MAX_HISTORY_WINDOW_SECONDS = 3600.0
 MIN_SETTINGS_INTERVAL_SECONDS = 2.0  # a reconfigure restarts the sensor (about 0.2 s of no samples)
-EXPERIMENT_ACTIVE_STATES = {"preflight", "calibrating", "running", "stopping"}
 
 
 class SamplingMixin:
-    """Mixed into Observer; relies on its stream, capture, window and status members."""
+    """Mixed into Observer; relies on its stream, window and status members."""
 
     # --- settings and raw-capture control (called from the HTTP thread) -------------------
 
@@ -92,18 +91,7 @@ class SamplingMixin:
                 "supported_odr_hz": sorted(ODR_NOMINAL_HZ),
                 "supported_stream_hz": list(STREAM_HZ_CHOICES)}
 
-    def _experiment_is_active(self) -> bool:
-        """True when the gimbal API reports a live experiment. An unreadable status does not block."""
-        latest, _history, _error = self.api.snapshot()
-        gimbal = latest.get("gimbal") if isinstance(latest, dict) else None
-        experiment = gimbal.get("experiment") if isinstance(gimbal, dict) else None
-        return isinstance(experiment, dict) and experiment.get("state") in EXPERIMENT_ACTIVE_STATES
-
     def _refuse_if_busy(self) -> None:
-        if self._capture_file is not None:
-            raise PermissionError("an experiment capture is active; rates cannot change now")
-        if self._experiment_is_active():
-            raise PermissionError("an experiment is running; rates cannot change now")
         with self._control_lock:
             if self._raw_request is not None or self._raw_file is not None:
                 raise PermissionError("a raw capture is in progress; rates cannot change now")
@@ -213,7 +201,6 @@ class SamplingMixin:
         self.recent_raw.append(sample)
         self.sample_stream.publish(sample)
         self._record_history(sample)
-        self._capture_imu_sample(sample)
         self._latest_1s.append(sample)
         self._baseline_window.append(sample)
         self.last_sample_monotonic = sample.monotonic
@@ -291,8 +278,6 @@ class SamplingMixin:
     def _poll_loop(self, sensor: Any) -> None:
         next_sample = time.monotonic()
         while not self.stop_event.is_set() and not self.reconfigure_event.is_set():
-            self._handle_capture_request()
-            self._close_orphaned_capture_if_needed()
             sample = sensor.read_sample()
             now = time.monotonic()
             if sample is not None:
@@ -318,8 +303,6 @@ class SamplingMixin:
             stats["max_loop_gap_ms"] = max(stats["max_loop_gap_ms"], round(1000 * (now - previous_start), 2))
             previous_start = now
             if now >= next_housekeeping:
-                self._handle_capture_request()
-                self._close_orphaned_capture_if_needed()
                 self._service_raw_capture(now, settings, clock)
                 next_housekeeping = now + HOUSEKEEPING_SECONDS
             batch = sensor.read_fifo_batch()
@@ -361,11 +344,8 @@ class SamplingMixin:
         if self._raw_file is not None and now >= self._raw_deadline:
             self._close_raw_capture(clock)
 
-    def _raw_directory(self) -> Path:
-        return self.experiment_root.parent / "raw"
-
     def _open_raw_capture(self, now: float, seconds: float, settings: ImuRateSettings) -> None:
-        directory = self._raw_directory()
+        directory = self.state_dir / "raw"
         try:
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%f")[:-3]

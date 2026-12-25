@@ -1,11 +1,7 @@
 from __future__ import annotations
 
-import threading
-from http import HTTPStatus
 from pathlib import Path
-from types import SimpleNamespace
 
-import pytest
 
 from control_runtime.state_constants import (  # noqa: E402
     AUTOMATIC_MOTOR_POWER_CUT,
@@ -25,7 +21,6 @@ from gimbalctl.motion.axis_calibration import (  # noqa: E402
 )
 
 from control.control_safety_support import bare_state  # noqa: E402
-from waiting import join, wait_until
 
 
 def test_web_speed_ceiling_matches_servo42d_command_ceiling() -> None:
@@ -48,86 +43,6 @@ def test_motor_api_fan_command_is_blocked_without_claiming_success() -> None:
     assert result["status"] == "blocked"
     assert result["enabled"] is None
     assert result["reason"] == "fan_control_is_owned_by_gimbal_fan_api"
-
-
-def test_pan_experiment_arbitration_is_atomic_and_still_allows_tilt_stop() -> None:
-    state = bare_state()
-    cancellations: list[bool] = []
-    state.experiment_runtime = SimpleNamespace(
-        cancel=lambda: cancellations.append(True) or {"state": "stopping"}
-    )
-    entered = threading.Event()
-    release = threading.Event()
-    action_result: list[tuple[object, object]] = []
-
-    def manual_pan_command() -> dict[str, str]:
-        entered.set()
-        wait_until(release.is_set)
-        return {"status": "sent"}
-
-    command_thread = threading.Thread(
-        target=lambda: action_result.append(
-            state.dispatch_motor_command("/api/motor/speed", 1, manual_pan_command, speed_rpm=12)
-        )
-    )
-    command_thread.start()
-    wait_until(entered.is_set)
-
-    claim_done = threading.Event()
-
-    def claim_experiment() -> None:
-        state._experiment_set_active("session-1")
-        claim_done.set()
-
-    claim_thread = threading.Thread(target=claim_experiment)
-    claim_thread.start()
-    assert not claim_done.wait(0.05)
-    release.set()
-    join(command_thread)
-    join(claim_thread)
-    assert not command_thread.is_alive() and not claim_thread.is_alive()
-    assert action_result == [(HTTPStatus.OK, {"status": "sent"})]
-
-    calls: list[int] = []
-    denied_status, _denied = state.dispatch_motor_command(
-        "/api/motor/speed", 1, lambda: calls.append(1) or {"status": "sent"}, speed_rpm=12
-    )
-    assert denied_status == HTTPStatus.CONFLICT
-    assert calls == []
-
-    tilt_stop_status, tilt_stop = state.dispatch_motor_command(
-        "/api/motor/stop", 2, lambda: {"status": "tilt_stopped"}
-    )
-    assert tilt_stop_status == HTTPStatus.OK
-    assert tilt_stop == {"status": "tilt_stopped"}
-    assert cancellations == []
-
-    tilt_zero_speed_status, tilt_zero_speed = state.dispatch_motor_command(
-        "/api/motor/speed", 2, lambda: {"status": "tilt_zero_speed_sent"}, speed_rpm=0
-    )
-    assert tilt_zero_speed_status == HTTPStatus.OK
-    assert tilt_zero_speed == {"status": "tilt_zero_speed_sent"}
-    assert cancellations == []
-
-    tilt_motion_calls: list[int] = []
-    tilt_motion_status, _tilt_motion = state.dispatch_motor_command(
-        "/api/motor/speed", 2, lambda: tilt_motion_calls.append(1) or {"status": "sent"}, speed_rpm=1
-    )
-    assert tilt_motion_status == HTTPStatus.CONFLICT
-    assert tilt_motion_calls == []
-
-    tilt_reverse_motion_status, _tilt_reverse_motion = state.dispatch_motor_command(
-        "/api/motor/speed", 2, lambda: tilt_motion_calls.append(-1) or {"status": "sent"}, speed_rpm=-1
-    )
-    assert tilt_reverse_motion_status == HTTPStatus.CONFLICT
-    assert tilt_motion_calls == []
-
-    pan_stop_status, pan_stop = state.dispatch_motor_command(
-        "/api/motor/stop", 1, lambda: pytest.fail("Pan stop must cancel the sweep, not race a CAN stop")
-    )
-    assert pan_stop_status == HTTPStatus.ACCEPTED
-    assert pan_stop["status"] == "cancelling_experiment"
-    assert cancellations == [True]
 
 
 def test_gpio_high_without_can_reply_is_not_reported_as_confirmed_supply() -> None:

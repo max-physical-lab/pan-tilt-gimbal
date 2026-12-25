@@ -276,44 +276,6 @@ def test_function_local_can_constructor_import_is_rejected() -> None:
     ]
 
 
-def test_capture_reservation_state_has_one_production_owner() -> None:
-    api_path = ROOT / "tools/gimbal_control_api.py"
-    coordinator_path = ROOT / "tools/control_runtime/encoder_capture_coordinator.py"
-    legacy_reads = []
-    for path in ROOT.joinpath("tools").rglob("*.py"):
-        if path in {api_path, coordinator_path, *_api_state_modules()}:
-            continue
-        if "_stationary_encoder_capture_reserved" in path.read_text(encoding="utf-8"):
-            legacy_reads.append(path.relative_to(ROOT).as_posix())
-    assert not legacy_reads, (
-        "Production callers must use stationary_capture_reserved(); the old ApiState field is only a compatibility view: "
-        f"{', '.join(legacy_reads)}"
-    )
-
-    coordinator_tree = ast.parse(coordinator_path.read_text(encoding="utf-8"))
-    coordinator_names = {node.name for node in coordinator_tree.body if isinstance(node, ast.ClassDef)}
-    assert "EncoderCaptureCoordinator" in coordinator_names
-    assert not any(
-        isinstance(node, ast.Name) and node.id == "ApiState"
-        for node in ast.walk(coordinator_tree)
-    ), "The capture coordinator must receive narrow ports, never ApiState."
-
-    state_fields = {"_reserved", "_finalizer_thread", "_finalizer_lock", "_finalizer_source", "_finalizer_request_error"}
-    state_writers = []
-    for path in ROOT.joinpath("tools").rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=path.as_posix())
-        for node in ast.walk(tree):
-            if not isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                continue
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                if isinstance(target, ast.Attribute) and target.attr in state_fields:
-                    state_writers.append((path.relative_to(ROOT).as_posix(), target.attr))
-    assert state_writers and {path for path, _field in state_writers} == {
-        "tools/control_runtime/encoder_capture_coordinator.py"
-    }, f"Capture reservation/finalizer state must be owned by the coordinator: {state_writers}"
-
-
 def test_position_admission_is_owned_by_narrow_service_and_api_keeps_composition() -> None:
     service_path = ROOT / "tools/control_runtime/position_control_service.py"
     service_tree = ast.parse(service_path.read_text(encoding="utf-8"))
@@ -520,31 +482,19 @@ def test_collaborators_only_reach_private_api_state_members_that_exist() -> None
 # and split a file when a new owner, reason to change or test boundary appears.
 REVIEW_LINE_THRESHOLD = 500
 REVIEWED_LARGE_MODULES = {
-    "tools/gimbal_control_api.py": 1400,
+    "tools/gimbal_control_api.py": 1050,
     "tools/gimbal_tft_display.py": 1460,
     "tools/gimbal_panel.py": 680,
-    "src/gimbalctl/encoder/auto_return_capture.py": 800,
     "src/gimbalctl/hardware/fan.py": 540,
-    "tools/gimbal_imu_observer.py": 620,
+    "tools/gimbal_imu_observer.py": 610,
     "src/gimbalctl/hardware/fan_outputs.py": 580,
-    "src/gimbalctl/encoder/stationary_capture.py": 650,
-    "src/gimbalctl/phase1/archive/store.py": 620,
     "src/gimbalctl/hardware/power_monitor.py": 545,
-    "tools/control_runtime/state_motion_loop.py": 590,
-    "tools/reports/encoder_log_report.py": 590,
-    "src/gimbalctl/can/rx_dispatcher.py": 580,
+    "tools/control_runtime/state_motion_loop.py": 560,
+    "src/gimbalctl/can/rx_dispatcher.py": 565,
     "src/gimbalctl/motion/send_trace.py": 560,
-    "src/gimbalctl/phase1/evidence/window.py": 560,
-    "src/gimbalctl/sweep/runtime_cells.py": 556,
-    "tools/control_runtime/state_speed_safety.py": 550,
+    "tools/control_runtime/state_speed_safety.py": 515,
     "src/gimbalctl/motion/position_controller.py": 610,
-    "tools/reports/sweep_report.py": 543,
-    "tools/control_runtime/state_position_reference.py": 540,
-    "src/gimbalctl/can/owner_runtime.py": 520,
-    "src/gimbalctl/motion/runtime_telemetry.py": 520,
-    "src/gimbalctl/motion/operator_path.py": 510,
-    "src/gimbalctl/motion/pointing_geometry.py": 510,
-    "src/gimbalctl/phase1/session_recorder.py": 510,
+    "src/gimbalctl/can/owner_runtime.py": 515,
 }
 
 

@@ -269,7 +269,6 @@ class ApiStateStatusHealthMixin:
             payload["system_health"] = self.system_health_snapshot()
             payload["observability"] = self.observability_snapshot()
             payload["imu"] = _read_imu_observer_status()
-            payload["experiment"] = self.experiment_runtime.snapshot()
             payload["motion_control"] = self.motion_runtime.snapshot()
             payload["encoder_feedback"] = self._encoder_feedback_payload()
             # In-memory counts, read for this page: the sweep behind the snapshot pauses while a path runs, and

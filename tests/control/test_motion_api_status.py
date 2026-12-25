@@ -27,7 +27,6 @@ def test_status_snapshot_exposes_owner_epoch_and_clock(monkeypatch) -> None:
     api._status_updated_at = time.monotonic()
     api.system_health_snapshot = lambda: {}
     api.observability_snapshot = lambda: {}
-    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
     expected_motion_snapshot = PlannedMotionRuntime().snapshot()
     api.motion_runtime = SimpleNamespace(
         has_active_motion=lambda: False,
@@ -75,7 +74,6 @@ def test_the_status_page_reads_the_pacer_counters_afresh_while_a_path_holds_off_
     api.motion_runtime = SimpleNamespace(has_active_motion=lambda: True, snapshot=lambda: {})
     api.system_health_snapshot = lambda: {}
     api.observability_snapshot = lambda: {}
-    api.experiment_runtime = SimpleNamespace(snapshot=lambda: {})
     api._encoder_feedback_payload = lambda: {}
     api.runtime_identity = None
     monkeypatch.setattr(state_status_health, "_read_imu_observer_status", lambda: {})
@@ -89,15 +87,7 @@ def test_the_status_page_reads_the_pacer_counters_afresh_while_a_path_holds_off_
     assert page["can_transport"]["age_seconds"] == 0.0  # read for this page, unlike the snapshot around it
 
 
-@pytest.mark.parametrize(
-    ("capture_reserved", "expected_request_next"),
-    [(False, True), (True, False)],
-)
-def test_background_status_refresh_suppresses_poll_producer_only_during_capture(
-    monkeypatch: pytest.MonkeyPatch,
-    capture_reserved: bool,
-    expected_request_next: bool,
-) -> None:
+def test_background_status_refresh_requests_the_next_raw_encoder_sample(monkeypatch: pytest.MonkeyPatch) -> None:
     api = bare_api()
     api.io_lock = threading.Lock()
     api.channel = "fake"
@@ -117,7 +107,6 @@ def test_background_status_refresh_suppresses_poll_producer_only_during_capture(
     api._can_last_error = None
     api._can_reopen_count = 0
     api.bus_session = lambda: nullcontext(FakeStatusBus())
-    api._stationary_encoder_capture_reserved = capture_reserved
     api._update_encoder_velocity = lambda *_args, **_kwargs: {
         "state": "warming",
         "sample_count": 1,
@@ -156,38 +145,8 @@ def test_background_status_refresh_suppresses_poll_producer_only_during_capture(
 
     snapshot = api.motor_status()
 
-    assert [request for _, request in requests] == [expected_request_next, expected_request_next]
-    assert [node_id for node_id, _ in requests] == [1, 2]
+    assert requests == [(1, True), (2, True)]
     assert [axis["raw_encoder_counts"] for axis in snapshot["axes"]] == [100, 100]
-
-
-def test_reserved_status_read_preserves_prior_inflight_poll_sample(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A pre-reservation response remains observable without being paired to a new request."""
-    api = bare_api()
-    api._stationary_encoder_capture_reserved = True
-    calls: list[bool] = []
-    prior_sample = {
-        "node_id": 1,
-        "source": "poll",
-        "request_sequence": 17,
-        "sequence": 42,
-        "raw_encoder_counts": 100,
-    }
-
-    def read_raw_observation(_bus, _owner, _node_id, *, request_next, **_kwargs):
-        calls.append(request_next)
-        return prior_sample
-
-    monkeypatch.setattr(state_motion_loop, "read_raw_encoder_observation", read_raw_observation)
-
-    observed = api._raw_encoder_observation(
-        object(), 1, timeout=0.01, request_next=True
-    )
-
-    assert calls == [False]
-    assert observed["source"] == "poll"
-    assert observed["request_sequence"] == 17
-    assert observed["sequence"] == 42
 
 
 def test_status_is_built_once_for_many_pollers_and_served_with_etag_and_gzip(monkeypatch) -> None:

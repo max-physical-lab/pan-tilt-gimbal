@@ -43,7 +43,6 @@ class _Transaction:
     expected_code: int
     replies: list[CanFrame] = field(default_factory=list)
     first_reply_at: float | None = None
-    request_started_at: float | None = None
     error: Exception | None = None
 
 
@@ -261,11 +260,7 @@ class CanRxDispatcher:
                     f"a one-way CAN readback is already pending for ID 0x{frame.arbitration_id:03x}, "
                     f"code 0x{expected_code:02x}"
                 )
-            transaction = _Transaction(
-                frame.arbitration_id,
-                expected_code,
-                request_started_at=self._clock.monotonic(),
-            )
+            transaction = _Transaction(frame.arbitration_id, expected_code)
             self._transactions[key] = transaction
 
         send_attempted = False
@@ -433,11 +428,7 @@ class CanRxDispatcher:
             quarantined = key in self._response_quarantines
             transaction = None if quarantined else self._transactions.get(key)
             if transaction is not None:
-                transaction.replies.append(replace(
-                    frame,
-                    received_at_monotonic=received_at,
-                    request_started_at_monotonic=transaction.request_started_at,
-                ))
+                transaction.replies.append(replace(frame, received_at_monotonic=received_at))
                 if transaction.first_reply_at is None:
                     transaction.first_reply_at = received_at
             if quarantined:
@@ -451,11 +442,7 @@ class CanRxDispatcher:
                 else:
                     inbox = self._frame_inboxes[key]
                     before = len(inbox)
-                    inbox.append(replace(
-                        frame,
-                        received_at_monotonic=received_at,
-                        request_started_at_monotonic=self._oneway_pending[key],
-                    ))
+                    inbox.append(replace(frame, received_at_monotonic=received_at))
                     if len(inbox) == inbox.maxlen and before == inbox.maxlen:
                         self._inbox_overwrites += 1
 

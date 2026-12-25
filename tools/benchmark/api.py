@@ -21,7 +21,7 @@ from benchmark.port import BenchmarkError, CanCounters, PowerReading, SetupLost
 DEFAULT_CONTROL_URL = "http://100.99.30.38:8765"
 DEFAULT_POWER_URL = "http://100.99.30.38:8766"
 DEFAULT_SSH_USER = "chenliangyu"  # the IMU stream is loopback-only on the Pi, so it is read through ssh
-MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/experiment/", "/api/power/")
+MUTATING_PREFIXES = ("/api/motor/", "/api/motion/", "/api/power/")
 SETTLE_RETRY_SECONDS = 120.0  # a 30 s soak was seen to leave the runtime refusing a new start for over a minute
 ACK_RETRY_SECONDS = 8.0
 START_TIMEOUT_SECONDS = 60.0  # the runtime plans the whole path before it answers a start: seconds for a dozen waypoints on the Pi

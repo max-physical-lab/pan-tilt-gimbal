@@ -10,8 +10,8 @@ from typing import Any
 from control_runtime.state_constants import (
     AXES,
     CAN_STATUS_TIMEOUT,
+    CAN_WRITE_TIMEOUT,
     ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
-    EXPERIMENT_CAN_WRITE_TIMEOUT,
     POSITION_CONTROL_SPIN_WINDOW_SECONDS,
     POSITION_ENCODER_TIMEOUT_RETRIES,
     POSITION_SETTLE_FEEDBACK_GRACE_SECONDS,
@@ -31,8 +31,6 @@ from gimbalctl.can.owner_runtime import (
 )
 from gimbalctl.can.tx_scheduler import PositionWriteReceipt
 from gimbalctl.hardware.gpio import GpioError
-from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus
-from gimbalctl.motion.feedback_cycle_capture import capture_motion_feedback_cycle
 from gimbalctl.motion.runtime_model import POSITION_FEEDBACK_INTERVAL_SECONDS, POSITION_KEEPALIVE_SECONDS
 
 
@@ -74,7 +72,7 @@ class ApiStateMotionLoopMixin:
             return self._position_command_writer.write_batch(
                 bus,
                 setpoints,
-                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                write_timeout=CAN_WRITE_TIMEOUT,
                 successfully_sent_nodes=successfully_sent_nodes,
                 attempted_nodes=attempted_nodes,
             )
@@ -94,12 +92,6 @@ class ApiStateMotionLoopMixin:
     ) -> Any | None:
         """Return the received 0x35 sample and optionally request its successor."""
 
-        # While a stationary capture owns polling, its dedicated producer is
-        # the only caller allowed to request the next 0x35 frame. Keep reading
-        # the owner's latest sample here so status/velocity snapshots remain
-        # useful, but do not create a competing background poll stream.
-        request_next = request_next and not self.stationary_capture_reserved()
-
         return read_raw_encoder_observation(
             bus,
             self.current_can_owner(),
@@ -107,7 +99,7 @@ class ApiStateMotionLoopMixin:
             timeout=timeout,
             request_next=request_next,
             poll_interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
-            poll_write_timeout=min(timeout, EXPERIMENT_CAN_WRITE_TIMEOUT),
+            poll_write_timeout=min(timeout, CAN_WRITE_TIMEOUT),
         )
 
     def _ingest_position_encoder_telemetry(
@@ -412,19 +404,11 @@ class ApiStateMotionLoopMixin:
                             if hold is not None:
                                 self._write_position_setpoint(bus, hold)
                         if feedback_due and feedback_reads_allowed:
-                            owner = self.current_can_owner()
-                            owner_id = str(
-                                getattr(owner, "instance_id", self.runtime_identity["process_instance_id"])
-                            )
                             try:
-                                coordinate, speed, readback_cycle = capture_motion_feedback_cycle(
-                                    self.motion_runtime,
-                                    bus,
-                                    node_id,
-                                    owner_instance_id=owner_id,
-                                    timeout_seconds=CAN_STATUS_TIMEOUT,
-                                    encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
+                                coordinate = bus.read_encoder(
+                                    node_id, timeout=CAN_STATUS_TIMEOUT, retry_timeouts=POSITION_ENCODER_TIMEOUT_RETRIES
                                 )
+                                speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                             except CanTimeout as exc:
                                 failing_since = feedback_failing_since.setdefault(node_id, now)
                                 if now - failing_since >= POSITION_SETTLE_FEEDBACK_GRACE_SECONDS:
@@ -455,11 +439,7 @@ class ApiStateMotionLoopMixin:
                                     coordinate_counts=coordinate.axis,
                                     speed_rpm=int(speed.rpm),
                                     now=last_feedback_at[node_id],
-                                    readback_cycle=(
-                                        readback_cycle
-                                        if readback_cycle.status is MotionReadbackCycleStatus.COMPLETE
-                                        else None
-                                    ),
+                                    encoder_received_at=coordinate.raw_frame.received_at_monotonic,
                                 )
 
                     # Poll drive speed at 10 Hz per active axis, but do not
@@ -482,7 +462,7 @@ class ApiStateMotionLoopMixin:
                             try:
                                 requested_at = bus.start_speed_readback(
                                     node_id,
-                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                    write_timeout=CAN_WRITE_TIMEOUT,
                                 )
                             except (GimbalCanError, OSError, TimeoutError, ValueError) as exc:
                                 self._position_speed_feedback_at[node_id] = feedback_now
@@ -532,7 +512,7 @@ class ApiStateMotionLoopMixin:
                                 speed_rpm=0,
                                 clockwise=False,
                                 acceleration=SPEED_ACCELERATION,
-                                write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
+                                write_timeout=CAN_WRITE_TIMEOUT,
                             )
                     except (GimbalCanError, OSError, TimeoutError, ValueError):
                         self._drop_dead_bus(swallow=True)

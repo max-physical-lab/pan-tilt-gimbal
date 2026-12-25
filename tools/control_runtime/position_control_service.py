@@ -25,7 +25,6 @@ class MotionRuntimePort(Protocol):
         waypoints: list[dict[int, float]],
         *,
         requested_duration_seconds: float | None = None,
-        allow_retarget: bool = True,
         requested_by: str | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]: ...
@@ -60,11 +59,8 @@ class PositionControlServicePorts:
     motion_runtime: MotionRuntimePort
     motor_command_gate: LockPort
     position_setpoint_gate: LockPort
-    experiment_gate: LockPort
     power_is_on: Callable[[], bool]
-    power_off_in_progress: Callable[[], bool]
     can_enabled_snapshot: Callable[[], Mapping[int, bool | None]]
-    experiment_owner: Callable[[], tuple[str | None, str | None]]
     speed_lease_registry: SpeedLeaseRegistry
     record_event: Callable[..., Any]
     record_path_ends: Callable[[], None]
@@ -89,12 +85,6 @@ class PositionControlService:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.motor_command_gate:
-            if ports.power_off_in_progress():
-                return {
-                    "status": "blocked",
-                    "node_id": node_id,
-                    "reason": "motor_power_off_transition_in_progress",
-                }
             if not ports.power_is_on():
                 return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
             if ports.can_enabled_snapshot().get(node_id) is not True:
@@ -124,12 +114,6 @@ class PositionControlService:
 
         ports = self._ports
         with ports.motor_command_gate:
-            if ports.power_off_in_progress():
-                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
-            with ports.experiment_gate:
-                owner_id, _owner_mode = ports.experiment_owner()
-                if owner_id is not None:
-                    return {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
             if not ports.power_is_on():
                 return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
             enabled = ports.can_enabled_snapshot()
@@ -146,7 +130,7 @@ class PositionControlService:
                     )
                 else:
                     result = ports.motion_runtime.set_waypoints(
-                        waypoints, allow_retarget=True, requested_by="operator_panel", start_by=start_by
+                        waypoints, requested_by="operator_panel", start_by=start_by
                     )
                 if result.get("status") == "accepted":
                     ports.set_t_ref_diagnostics(None)
@@ -219,19 +203,12 @@ class PositionControlService:
         *,
         t_ref_seconds: float,
         update_rate_hz: int,
-        experiment_session_id: str | None = None,
         encoder_poll_hz: int | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
         ports = self._ports
         poll_every = None if encoder_poll_hz is None else poll_every_slots(encoder_poll_hz, update_rate_hz)
         with ports.motor_command_gate:
-            if ports.power_off_in_progress():
-                return {"status": "blocked", "reason": "motor_power_off_transition_in_progress"}
-            with ports.experiment_gate:
-                owner_id, _ = ports.experiment_owner()
-                if owner_id is not None and owner_id != experiment_session_id:
-                    return {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
             if not ports.power_is_on():
                 return {"status": "blocked", "reason": "motor_power_gpio17_is_off"}
             enabled = ports.can_enabled_snapshot()
@@ -285,10 +262,6 @@ class PositionControlService:
     def set_planned_position_update_rate(self, update_rate_hz: int) -> dict[str, Any]:
         ports = self._ports
         with ports.motor_command_gate:
-            with ports.experiment_gate:
-                owner_id, _ = ports.experiment_owner()
-                if owner_id is not None:
-                    return {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
             try:
                 with ports.position_setpoint_gate:
                     result = ports.motion_runtime.set_update_rate(update_rate_hz)
@@ -303,28 +276,28 @@ class PositionControlService:
         ports.request_status_refresh()
         return {"status": "ok", **result}
 
-    def stop_planned_position(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
+    def stop_planned_position(self, node_id: int) -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.position_setpoint_gate:
-            result = ports.motion_runtime.request_stop(node_id, requested_by=source)
+            result = ports.motion_runtime.request_stop(node_id, requested_by="operator_panel")
         ports.record_event(
             "planned_position_stop_requested",
-            source=source,
+            source="operator_panel",
             reason="jerk_limited_stop_requested",
             details={"node_id": node_id, "path_id": None, **result},
         )
         return {"status": "stopping", "motion": result}
 
-    def release_position_reference(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
+    def release_position_reference(self, node_id: int) -> dict[str, Any]:
         ports = self._ports
         _validate_axis(node_id, ports.axes)
         with ports.position_setpoint_gate:
-            result = ports.motion_runtime.release_reference(node_id, requested_by=source)
+            result = ports.motion_runtime.release_reference(node_id, requested_by="operator_panel")
         refused = result.get("released") is False
         ports.record_event(
             "planned_position_release_refused" if refused else "planned_position_reference_released",
-            source=source,
+            source="operator_panel",
             reason="axis_not_settled" if refused else "returned_axis_to_speed_control_mode",
             details={"node_id": node_id, **result},
         )

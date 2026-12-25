@@ -19,7 +19,7 @@ GPIO17 是馬達電源閘，GPIO18（實體 Pin 12）是 Pi 主機板風扇（GP
 
 ## 來源、測試與發布
 
-- `src/gimbalctl/` 按領域分子套件（`can/`、`encoder/`、`motion/`、`phase1/`、`hardware/` …）；`tools/` 頂層只放 systemd 直接啟動的服務入口，其協作者、報表與診斷在 `control_runtime/`、`imu_observer/`、`phase1_api/`、`reports/`、`diagnostics/`；`web/` 放面板；`deploy/` 以 `units/`、`host-scripts/`、`config/` 分類，唯一的發布工具是 `deploy.py`；`tests/` 子目錄鏡像上述領域。完整責任表在 [`docs/README.md`](docs/README.md)。
+- `src/gimbalctl/` 按領域分子套件（`can/`、`encoder/`、`motion/`、`hardware/` …）；`tools/` 頂層只放 systemd 直接啟動的服務入口，其協作者與診斷在 `control_runtime/`、`imu_observer/`、`diagnostics/`；`web/` 放面板；`deploy/` 以 `units/`、`host-scripts/`、`config/` 分類，唯一的發布工具是 `deploy.py`；`tests/` 子目錄鏡像上述領域。完整責任表在 [`docs/README.md`](docs/README.md)。
 - Python 版本與依賴一律使用 `uv`（Python 3.13）；不用裸 `python`／`python3`。
 - 任務完成不是「改好檔案」：實作與測試完成並進入 `main` 後，同一任務內用 [`deploy/deploy.py`](deploy/deploy.py) 發布（`push`、`status`、`rollback`，見 [`docs/gimbal-release.md`](docs/gimbal-release.md)），以 `status` 讀回每個服務的版本與健康。不要每存一次檔就部署。工具拒絕時先處理它說的原因，不可用手動複製檔案繞過；仍有客觀阻礙就說「已測試但未部署」，不可稱作已完成。
 - TFT 顯示資料流、唯一 framebuffer writer、網頁輸出預覽與姿態可信度邊界，以 [`docs/display-pipeline.md`](docs/display-pipeline.md) 為交接正本；新顯示功能接在既有 renderer，不新增平行硬體讀取者。

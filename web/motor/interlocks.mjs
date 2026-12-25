@@ -54,9 +54,6 @@ export function bestEffortStopOutcome(result) {
   if (status === 'stopping') {
     return {accepted: true, message: '已要求平滑停止；正在確認最新狀態。'};
   }
-  if (status === 'cancelling_experiment') {
-    return {accepted: true, message: '已要求停止目前動作；正在確認最新狀態。'};
-  }
   if (status === 'speed_transport_stopped' || status === 'speed_verification_stopped') {
     return {accepted: true, message: '控制器已確認停止；原速度命令或回讀曾發生異常，請查看診斷。'};
   }

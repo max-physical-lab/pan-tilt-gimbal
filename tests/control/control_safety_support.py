@@ -42,25 +42,6 @@ def bare_state() -> ApiState:
     state.motion_runtime = PlannedMotionRuntime()
     state._motor_command_gate = threading.RLock()
     state._position_setpoint_gate = threading.RLock()
-    state._experiment_lock = threading.RLock()
-    state._experiment_session_id = None
-    state._experiment_motion_mode = None
-    idle_capture = SimpleNamespace(
-        status=lambda: SimpleNamespace(as_dict=lambda: {
-            "state": "idle", "evidence": None, "finalization": None,
-            "disable_acknowledged": {},
-        })
-    )
-    state.stationary_encoder_capture = idle_capture
-    state.auto_return_encoder_capture = idle_capture
-    state.encoder_capture_coordinator = control_api_module.EncoderCaptureCoordinator(
-        control_api_module.EncoderCaptureCoordinatorPorts(
-            motor_command_gate=state._motor_command_gate,
-            polling_capture=lambda: state.stationary_encoder_capture,
-            auto_return_capture=lambda: state.auto_return_encoder_capture,
-            record_event=lambda *args, **kwargs: None,
-        )
-    )
     state._axis_status_lock = threading.Lock()
     state._axis_status_cache = {}
     state._axis_retry_after = {node_id: 0.0 for node_id in AXES}

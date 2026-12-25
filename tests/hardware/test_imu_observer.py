@@ -1,13 +1,11 @@
 from __future__ import annotations
 
 import ctypes
-import hashlib
 import importlib.util
 import json
 import math
 import sys
 import time
-import uuid
 from pathlib import Path
 
 import pytest
@@ -26,7 +24,6 @@ _SPEC.loader.exec_module(observer)
 from gimbalctl.hardware.imu import decode_ready_sample  # noqa: E402
 from imu_observer import observation_support  # noqa: E402
 from imu_observer.config import (  # noqa: E402
-    CAPTURE_OWNER_MAX_AGE_SECONDS,
     CTRL1_XL,
     CTRL2_G,
     CTRL3_C,
@@ -57,7 +54,6 @@ observer.CTRL3_C = CTRL3_C
 observer.WHO_AM_I_REGISTER = WHO_AM_I_REGISTER
 observer.WHO_AM_I_LSM6DS3 = WHO_AM_I_LSM6DS3
 observer.IMU_CONFIGURATION = IMU_CONFIGURATION
-observer.CAPTURE_OWNER_MAX_AGE_SECONDS = CAPTURE_OWNER_MAX_AGE_SECONDS
 observer.JOURNAL_MAX_BYTES = JOURNAL_MAX_BYTES
 observer.JOURNAL_KEEP_RECORDS = JOURNAL_KEEP_RECORDS
 observer.I2CDevice = I2CDevice
@@ -66,7 +62,6 @@ observer.LSM6DS3 = LSM6DS3
 observer._LIBC = _LIBC
 observer.decode_ready_sample = decode_ready_sample
 observer.EventJournal = observation_support.EventJournal
-observer.hashlib = hashlib
 
 
 def _sensor_block(words: list[int]) -> bytes:
@@ -178,156 +173,6 @@ def test_decode_ready_sample_keeps_gyro_and_accel_data_independent() -> None:
         gyro_monotonic=None,
         accel_monotonic=None,
     ) is None
-
-
-def test_experiment_capture_preserves_raw_counts_and_finalizes_with_hash(tmp_path: Path) -> None:
-    run_id = "018f47b2-22a4-7cc0-9f2a-bb683e3cdb51"
-    session_id = str(uuid.uuid4())
-    start_request_id = str(uuid.uuid4())
-    stop_request_id = str(uuid.uuid4())
-    runtime_dir = tmp_path / "runtime"
-    experiment_root = tmp_path / "experiments"
-    instance = observer.Observer(
-        api_url="http://unused.invalid",
-        journal_path=tmp_path / "events.jsonl",
-        runtime_dir=runtime_dir,
-        status_path=runtime_dir / "status.json",
-        experiment_root=experiment_root,
-    )
-    request_path = runtime_dir / "experiment-capture-request.json"
-    request_path.parent.mkdir(parents=True)
-    instance.api.latest = {
-        "received_monotonic": time.monotonic(),
-        "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
-    }
-    request_path.write_text(json.dumps({
-        "request_id": start_request_id,
-        "action": "start",
-        "run_id": run_id,
-        "session_id": session_id,
-    }), encoding="utf-8")
-
-    instance._handle_capture_request()
-    start_status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
-    assert start_status["request_id"] == start_request_id
-    assert start_status["state"] == "capturing"
-    instance._capture_imu_sample(observer.ImuSample(
-        monotonic=12.5,
-        gyro_dps=(0.875, -1.75, 2.625),
-        accel_g=(0.0, 0.0, 1.0),
-        gyro_monotonic=12.5,
-        accel_monotonic=12.5,
-        i2c_read_seconds=0.001,
-        gyro_raw=(100, -200, 300),
-        accel_raw=(0, 0, 16384),
-    ))
-    request_path.write_text(json.dumps({
-        "request_id": stop_request_id,
-        "action": "stop",
-        "run_id": run_id,
-        "session_id": session_id,
-    }), encoding="utf-8")
-    instance._handle_capture_request()
-
-    run_dir = experiment_root / run_id
-    records = [json.loads(line) for line in (run_dir / "imu.jsonl").read_text().splitlines()]
-    capture_status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
-    assert records == [{
-        "monotonic": 12.5,
-        "gyro_monotonic": 12.5,
-        "gyro_raw": [100, -200, 300],
-        "gyro_dps": [0.875, -1.75, 2.625],
-        "accel_monotonic": 12.5,
-        "accel_raw": [0, 0, 16384],
-        "accel_g": [0.0, 0.0, 1.0],
-        "i2c_read_seconds": 0.001,
-    }]
-    assert capture_status["state"] == "complete"
-    assert capture_status["request_id"] == stop_request_id
-    assert capture_status["sample_count"] == 1
-    assert capture_status["sha256"] == observer.hashlib.sha256((run_dir / "imu.jsonl").read_bytes()).hexdigest()
-
-
-def test_experiment_capture_waits_for_live_api_owner_and_closes_confirmed_orphan(tmp_path: Path) -> None:
-    runtime_dir = tmp_path / "runtime"
-    experiment_root = tmp_path / "experiments"
-    instance = observer.Observer(
-        api_url="http://unused.invalid",
-        journal_path=tmp_path / "events.jsonl",
-        runtime_dir=runtime_dir,
-        status_path=runtime_dir / "status.json",
-        experiment_root=experiment_root,
-    )
-    request_path = runtime_dir / "experiment-capture-request.json"
-    request_path.parent.mkdir(parents=True)
-    request_id = str(uuid.uuid4())
-    run_id = str(uuid.uuid4())
-    session_id = str(uuid.uuid4())
-    request_path.write_text(json.dumps({
-        "request_id": request_id,
-        "action": "start",
-        "run_id": run_id,
-        "session_id": session_id,
-    }), encoding="utf-8")
-
-    instance._handle_capture_request()
-    status_path = runtime_dir / "experiment-capture-status.json"
-    assert json.loads(status_path.read_text())["state"] == "waiting_for_api_status"
-    assert not experiment_root.exists()
-
-    instance.api.latest = {
-        "received_monotonic": time.monotonic(),
-        "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
-    }
-    instance._handle_capture_request()
-    assert json.loads(status_path.read_text())["state"] == "capturing"
-
-    # A single stale API sample is unknown, not evidence that ownership ended.
-    instance.api.latest = {
-        "received_monotonic": time.monotonic() - observer.CAPTURE_OWNER_MAX_AGE_SECONDS - 1.0,
-        "gimbal": {"experiment": {"session_id": session_id, "state": "running"}},
-    }
-    instance._close_orphaned_capture_if_needed()
-    assert instance._capture_file is not None
-    assert json.loads(status_path.read_text())["state"] == "capturing"
-
-    instance.api.latest = {
-        "received_monotonic": time.monotonic(),
-        "gimbal": {"experiment": {"session_id": session_id, "state": "idle"}},
-    }
-    instance._close_orphaned_capture_if_needed()
-    final_status = json.loads(status_path.read_text())
-    assert final_status["state"] == "orphaned"
-    assert "no longer live" in final_status["error"]
-    assert Path(final_status["path"]).is_file()
-
-
-def test_experiment_capture_rejects_path_injection_and_does_not_create_files(tmp_path: Path) -> None:
-    runtime_dir = tmp_path / "runtime"
-    experiment_root = tmp_path / "experiments"
-    instance = observer.Observer(
-        api_url="http://unused.invalid",
-        journal_path=tmp_path / "events.jsonl",
-        runtime_dir=runtime_dir,
-        status_path=runtime_dir / "status.json",
-        experiment_root=experiment_root,
-    )
-    request_path = runtime_dir / "experiment-capture-request.json"
-    request_path.parent.mkdir(parents=True)
-    request_path.write_text(json.dumps({
-        "request_id": str(uuid.uuid4()),
-        "action": "start",
-        "run_id": "../../escape",
-        "session_id": str(uuid.uuid4()),
-    }), encoding="utf-8")
-
-    instance._handle_capture_request()
-
-    capture_status = json.loads((runtime_dir / "experiment-capture-status.json").read_text())
-    assert capture_status["state"] == "error"
-    assert observer.Observer._valid_capture_request_id(capture_status["request_id"])
-    assert capture_status["error"] == "invalid_run_id"
-    assert not experiment_root.exists()
 
 
 def test_window_summary_reports_real_sample_rate_and_gaps() -> None:
@@ -477,9 +322,6 @@ def test_observer_broadcasts_each_52hz_sensor_sample_without_five_second_aggrega
         runtime_dir=tmp_path / "runtime",
         status_path=tmp_path / "runtime" / "status.json",
     )
-    instance._handle_capture_request = lambda: None
-    instance._close_orphaned_capture_if_needed = lambda: None
-    instance._capture_imu_sample = lambda _sample: None
     instance._observe_window = lambda *_args: None
     instance._write_status = lambda _details: None
 

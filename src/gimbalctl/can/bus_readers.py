@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 
 from gimbalctl.can.codec import (
     _validate_reply,
@@ -153,7 +152,6 @@ class SlcanBusSystemReadersMixin:
                 wait_for_quarantine=True,
             )
         self._flush_input()
-        request_started_at = time.monotonic()
         self.send(frame)
         deadline = time.monotonic() + timeout
         replies: list[CanFrame] = []
@@ -170,10 +168,7 @@ class SlcanBusSystemReadersMixin:
             if not reply.data or reply.data[0] != expected_code:
                 continue
             _validate_reply(reply, expected_code)
-            replies.append(replace(
-                reply,
-                request_started_at_monotonic=request_started_at,
-            ))
+            replies.append(reply)
             if first_reply_at is None:
                 first_reply_at = time.monotonic()
                 if collect_window <= 0:

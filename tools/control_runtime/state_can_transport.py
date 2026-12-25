@@ -234,27 +234,10 @@ class ApiStateCanTransportMixin:
             should_recycle = self._can_failure_streak >= CAN_RECOVERY_FAILURES
         if not should_recycle:
             return
-        # Fence recycling against workflow admission. The API acquires the
-        # same command gate before publishing an experiment lease and retains
-        # that lease until the operation has stopped and cleaned up. Holding
-        # the gate through the drop makes owner pinning and this recovery path
-        # mutually exclusive; an admitted workflow keeps its sole CAN owner.
+        # A command admitted under the gate keeps the bus it was admitted on:
+        # holding the gate through the drop makes the two mutually exclusive.
         with self._motor_command_gate:
-            with self._experiment_lock:
-                workflow_session = self._experiment_session_id
-                workflow_mode = self._experiment_motion_mode
-            if workflow_session is not None:
-                self._record_event(
-                    "can_bus_recycle_deferred",
-                    source="transport",
-                    reason="workflow_owns_can_owner",
-                    details={"session_id": workflow_session, "mode": workflow_mode},
-                )
-                return
             with self.io_lock:
-                with self._experiment_lock:
-                    if self._experiment_session_id is not None:
-                        return
                 try:
                     self._drop_dead_bus()
                 except (GimbalCanError, OSError) as error:

@@ -16,7 +16,6 @@ REFERENCE_STREAM_HZ = 52  # the rate every count-based constant below was tuned 
 RATE_WINDOW_SECONDS = 2.0  # observed-rate and 1 s summary deque headroom
 BASELINE_DEQUE_SECONDS = 10.0  # twice BASELINE_WINDOW_SECONDS so a closed window never starves the span test
 EDGE_SECONDS = 40 / REFERENCE_STREAM_HZ  # gravity start/end averaging span of the stationary-baseline test
-CAPTURE_FLUSH_SECONDS = 1.0
 GAP_FACTOR = 1.5  # a sample interval beyond this many periods counts as missed samples
 GATE_TOLERANCE = 0.15
 REFERENCE_BAND_HZ = (45.0, 58.0)  # the release gates' historical 52 Hz acceptance band, kept exactly
@@ -61,10 +60,6 @@ class StreamTiming:
     @property
     def edge_samples(self) -> int:
         return round(EDGE_SECONDS * self.stream_hz)
-
-    @property
-    def capture_flush_samples(self) -> int:
-        return round(CAPTURE_FLUSH_SECONDS * self.stream_hz)
 
     @property
     def probe_samples(self) -> int:

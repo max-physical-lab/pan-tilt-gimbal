@@ -11,8 +11,6 @@ import argparse
 import json
 import os
 import signal
-import shutil
-import stat
 import sys
 import threading
 import time
@@ -32,22 +30,8 @@ from gimbalctl.can.f5_pacer_stream import PacedF5Stream  # noqa: E402
 from gimbalctl.service.status_response_cache import RESPONSE_AGE_HEADER, StatusResponseCache  # noqa: E402
 from gimbalctl.encoder.velocity import EncoderVelocityEstimator, EncoderVelocityTracker  # noqa: E402
 from gimbalctl.encoder.feedback_models import AutoReturnCleanupError  # noqa: E402
-from gimbalctl.encoder.stationary_capture import StationaryEncoderCaptureService  # noqa: E402
-from gimbalctl.encoder.auto_return_capture import AutoReturnEncoderCaptureService  # noqa: E402
-import control_runtime.encoder_auto_return_capture_routes as encoder_auto_return_capture_routes  # noqa: E402
-import control_runtime.encoder_poll_capture_routes as encoder_poll_capture_routes  # noqa: E402
-import phase1_api.candidate_routes as phase1_candidate_routes  # noqa: E402
-from phase1_api.candidate_api_adapter import Phase1CandidateApiAdapter  # noqa: E402
-from phase1_api.candidate_service import Phase1CandidateService  # noqa: E402
-import phase1_api.study_routes as phase1_study_routes  # noqa: E402
-from phase1_api.study_api_adapter import Phase1StudyApiAdapter  # noqa: E402
-from phase1_api.study_service import Phase1StudyService  # noqa: E402
 from control_runtime.position_command_writer import PositionCommandWriter  # noqa: E402
 from control_runtime.can_bus_session import CanBusSessionPorts, CanBusSessionService  # noqa: E402
-from control_runtime.encoder_capture_coordinator import (  # noqa: E402
-    EncoderCaptureCoordinator,
-    EncoderCaptureCoordinatorPorts,
-)
 from control_runtime.speed_lease_registry import SpeedLeaseRegistry  # noqa: E402
 from gimbalctl.motion.speed_units import (  # noqa: E402
     F6SpeedCommand,
@@ -55,10 +39,6 @@ from gimbalctl.motion.speed_units import (  # noqa: E402
     platform_rad_s_to_f6,
 )
 from gimbalctl.hardware.gpio import GpioError, GpioState, PinctrlLine  # noqa: E402
-from gimbalctl.sweep.runtime import SineSweepRuntime  # noqa: E402
-from gimbalctl.sweep.runtime_records import SweepRuntimeError  # noqa: E402
-from gimbalctl.motion.studies.speed_ladder_archive import MotionSpeedLadderArchiveReader  # noqa: E402
-from gimbalctl.motion.studies.duration_archive import MotionDurationStudyArchiveReader  # noqa: E402
 from gimbalctl.motion.runtime import PlannedMotionRuntime  # noqa: E402
 from gimbalctl.motion.value_types import CommandRefused  # noqa: E402
 from gimbalctl.service.release_identity import runtime_release_identity  # noqa: E402
@@ -70,7 +50,6 @@ from control_runtime.state_constants import (  # noqa: E402
     API_SHUTDOWN_AUTO_RETURN_RETRY_INTERVAL_SECONDS,
     API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS,
     API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS,
-    API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS,
     API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS,
     AXES,
     CAN_STATUS_TIMEOUT,
@@ -82,7 +61,6 @@ from control_runtime.state_constants import (  # noqa: E402
     SPEED_LEASE_SECONDS,
 )
 from control_runtime.state_diagnostics import _read_system_health  # noqa: E402
-from control_runtime.state_experiment_capture import ApiStateExperimentCaptureMixin  # noqa: E402
 from control_runtime.state_f5_stream import ApiStateF5StreamMixin  # noqa: E402
 from control_runtime.state_helpers import (  # noqa: E402
     MissingIdempotencyKey,
@@ -101,28 +79,9 @@ from control_runtime.state_power import ApiStatePowerMixin  # noqa: E402
 from control_runtime.state_shutdown import ApiStateShutdownMixin  # noqa: E402
 from control_runtime.state_speed_commands import ApiStateSpeedCommandsMixin  # noqa: E402
 from control_runtime.state_speed_safety import ApiStateSpeedSafetyMixin  # noqa: E402
-from control_runtime.state_stationary_capture import ApiStateStationaryCaptureMixin  # noqa: E402
 from control_runtime.state_status_health import ApiStateStatusHealthMixin  # noqa: E402
 
 
-RETIRED_STUDY_PATHS = frozenset({
-    "/api/experiment/motion-duration-study",
-    "/api/experiment/motion-duration-study/status",
-    "/api/experiment/motion-speed-ladder",
-    "/api/experiment/motion-speed-ladder/status",
-})
-RETIRED_STUDY_BODY = {
-    "status": "error",
-    "error": "study_retired",
-    "message": (
-        "the legacy cap-ladder and duration-study workflows are retired; "
-        "archived sessions remain readable through their manifest/artifact routes"
-    ),
-    "replacement": "/api/experiment/phase1-rate-study",
-}
-
-
-POSITION_ENCODER_CAPTURE_INTERVAL_SECONDS = 0.1
 # CPython lets a running thread keep the GIL for 5 ms by default, which delayed the
 # F5 control thread behind HTTP/status work (500 Hz frame interval p99 6-8 ms).
 GIL_SWITCH_INTERVAL_SECONDS = 0.0005
@@ -136,8 +95,7 @@ API_SHUTDOWN_FIRST_AUTO_RETURN_DISABLE_TIMEOUT_SECONDS = 3.0
 # 1.9-second maximum up to keep the documented aggregate conservative.
 API_SHUTDOWN_RETRY_IN_FLIGHT_OVERRUN_SECONDS = 2.0
 API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS = (
-    3 * API_SHUTDOWN_RUNTIME_CLOSE_TIMEOUT_SECONDS
-    + API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
+    API_SHUTDOWN_PLANNED_MOTION_SETTLE_TIMEOUT_SECONDS
     + sum(API_SHUTDOWN_WORKER_JOIN_TIMEOUTS_SECONDS)
     + API_SHUTDOWN_FIRST_AUTO_RETURN_DISABLE_TIMEOUT_SECONDS
     + API_SHUTDOWN_AUTO_RETURN_RETRY_SECONDS
@@ -146,7 +104,6 @@ API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS = (
 EVENT_HISTORY_LIMIT = 256
 EVENT_JOURNAL_PATH = ROOT / "var" / "gimbal-events.jsonl"
 EVENT_JOURNAL_MAX_BYTES = 4 * 1024 * 1024
-EXPERIMENT_DATA_ROOT = Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments")
 
 
 class ApiState(
@@ -156,8 +113,6 @@ class ApiState(
     ApiStatePositionReferenceMixin,
     ApiStatePowerMixin,
     ApiStateCanTransportMixin,
-    ApiStateExperimentCaptureMixin,
-    ApiStateStationaryCaptureMixin,
     ApiStateF5StreamMixin,
     ApiStateStatusHealthMixin,
     ApiStateShutdownMixin,
@@ -240,71 +195,21 @@ class ApiState(
         self._status_stop = threading.Event()
         self._status_updated_at = 0.0
         self._shutdown_workers_stopped = False
-        self._can_owner_close_lock = threading.Lock()
-        self._can_owner_close_requested = False
-        self._can_owner_close_complete = False
-        self._can_owner_close_attempted = False
-        self._can_owner_close_reaper: threading.Thread | None = None
-        self._shutdown_started_at: float | None = None
         self._status_failure_streak = 0
         self._health_lock = threading.Lock()
         self._health_stop = threading.Event()
         self._system_health_payload = _read_system_health()
         self._system_health_updated_at = time.monotonic()
         self._motor_command_gate = threading.RLock()
-        self._power_off_in_progress = False
         # Linearize generation changes with each complete trajectory F5 tick.
         # Callers hold this only around runtime mutations; the motion writer
         # acquires the CAN channel before entering this gate.
         self._position_setpoint_gate = threading.RLock()
         # Plans paced F5 frames ahead; only the motion control thread uses it.
         self._f5_stream = PacedF5Stream(self.motion_runtime, self._position_setpoint_gate)
-        self._experiment_lock = threading.RLock()
-        self._experiment_session_id: str | None = None
-        self._experiment_motion_mode: str | None = None
         self.position_control_service = self._build_position_control_service()
         self._status_response_cache = StatusResponseCache(
             self._build_status_response, ttl_seconds=STATUS_RESPONSE_TTL_SECONDS
-        )
-        self.stationary_encoder_capture = StationaryEncoderCaptureService(
-            archive_root=EXPERIMENT_DATA_ROOT,
-            preflight=self._stationary_encoder_capture_preflight,
-            current_owner=self.current_can_owner,
-        )
-        self.auto_return_encoder_capture = AutoReturnEncoderCaptureService(
-            archive_root=EXPERIMENT_DATA_ROOT,
-            preflight=self._stationary_encoder_capture_preflight,
-            current_owner=self.current_can_owner,
-        )
-        self.encoder_capture_coordinator = EncoderCaptureCoordinator(
-            EncoderCaptureCoordinatorPorts(
-                motor_command_gate=self._motor_command_gate,
-                polling_capture=lambda: self.stationary_encoder_capture,
-                auto_return_capture=lambda: self.auto_return_encoder_capture,
-                record_event=self._record_event,
-            )
-        )
-        self.experiment_runtime = SineSweepRuntime(
-            experiment_root=EXPERIMENT_DATA_ROOT,
-            preflight=self._experiment_preflight,
-            monitor=self._experiment_monitor,
-            read_encoder=self._experiment_read_encoder,
-            send_speed=self._experiment_send_speed,
-            send_position=self._experiment_send_position,
-            renew_lease=self._experiment_renew_lease,
-            set_active=self._experiment_set_active,
-            relax_after_use=self._experiment_relax_after_use,
-            imu_capture=self._experiment_imu_capture,
-        )
-        self.motion_speed_ladder_archive = MotionSpeedLadderArchiveReader(EXPERIMENT_DATA_ROOT)
-        self.motion_duration_study_archive = MotionDurationStudyArchiveReader(EXPERIMENT_DATA_ROOT)
-        self.phase1_candidate_service = Phase1CandidateService(
-            Phase1CandidateApiAdapter(self),
-            archive_root=EXPERIMENT_DATA_ROOT,
-        )
-        self.phase1_study_service = Phase1StudyService(
-            Phase1StudyApiAdapter(self),
-            archive_root=EXPERIMENT_DATA_ROOT,
         )
         self._motor_power_service = self._build_motor_power_service()
         self._status_payload = self._initial_status()
@@ -364,58 +269,18 @@ class ApiState(
         *,
         speed_rpm: int | None = None,
     ) -> tuple[HTTPStatus, dict[str, Any]]:
-        """Atomically arbitrate manual CAN commands against the Pan sweep."""
+        """Atomically arbitrate a manual CAN command against planned-position mode."""
 
         with self._motor_command_gate:
-            is_stop = path == "/api/motor/stop" or (
-                path == "/api/motor/speed" and speed_rpm == 0
-            )
-            if getattr(self, "_power_off_in_progress", False) and not is_stop:
-                return HTTPStatus.CONFLICT, {
-                    "status": "error",
-                    "message": "motor power-off transition blocks new motor commands",
-                }
-            if self.stationary_capture_reserved():
-                if not is_stop:
-                    return HTTPStatus.CONFLICT, {
-                        "status": "error",
-                        "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motor commands",
-                    }
-                self._invalidate_stationary_capture_for_emergency_stop()
             if self.motion_runtime.has_reference(node_id):
-                if is_stop:
+                if path == "/api/motor/stop" or (path == "/api/motor/speed" and speed_rpm == 0):
                     return HTTPStatus.ACCEPTED, self.stop_planned_position(node_id)
                 return HTTPStatus.CONFLICT, {
                     "status": "error",
                     "message": "axis is in planned-position mode; release its position reference before using speed, zero, or CAN-enable controls",
                     "motion": self.motion_runtime.snapshot()["axes"][str(node_id)],
                 }
-            with self._experiment_lock:
-                active = self._experiment_session_id is not None
-            if not active:
-                return HTTPStatus.OK, command()
-            pan_stop = node_id == 1 and (
-                path == "/api/motor/stop"
-                or (path == "/api/motor/speed" and speed_rpm == 0)
-            )
-            if pan_stop:
-                result = self.experiment_runtime.cancel()
-                return HTTPStatus.ACCEPTED, {
-                    "status": "cancelling_experiment",
-                    "experiment": result,
-                }
-            # A stop for the other axis remains a valid safety command; the
-            # Pan trajectory owns all other motion/configuration commands.
-            tilt_stop = node_id == 2 and (
-                path == "/api/motor/stop"
-                or (path == "/api/motor/speed" and speed_rpm == 0)
-            )
-            if tilt_stop:
-                return HTTPStatus.OK, command()
-            return HTTPStatus.CONFLICT, {
-                "status": "error",
-                "message": "Pan is reserved by the active experiment; cancel it before another CAN control command",
-            }
+            return HTTPStatus.OK, command()
 
     def dispatch_motion_command(
         self,
@@ -423,23 +288,10 @@ class ApiState(
         node_id: int,
         command: Callable[[], dict[str, Any]],
     ) -> tuple[HTTPStatus, dict[str, Any]]:
-        """Serialize planned-mode state changes against experiments and manual commands."""
+        """Serialize planned-mode state changes against manual commands."""
 
         _validate_axis(node_id)
         with self._motor_command_gate:
-            if self.stationary_capture_reserved():
-                if path != "/api/motion/position/stop":
-                    return HTTPStatus.CONFLICT, {
-                        "status": "error",
-                        "message": "stationary Encoder capture owns CAN polling; finish or cancel it before motion commands",
-                    }
-                self._invalidate_stationary_capture_for_emergency_stop()
-            with self._experiment_lock:
-                if self._experiment_session_id is not None:
-                    return HTTPStatus.CONFLICT, {
-                        "status": "error",
-                        "message": "a CAN experiment owns the control channel; cancel it before planned-position control",
-                    }
             result = command()
             if path != "/api/motion/stop":
                 self.request_status_refresh()
@@ -618,7 +470,6 @@ class Handler(BaseHTTPRequestHandler):
                         "safety": snapshot.get("safety"),
                         "observability": snapshot.get("observability"),
                         "system_health": snapshot.get("system_health"),
-                        "experiment": snapshot.get("experiment"),
                         "status_age_seconds": snapshot.get("status_age_seconds"),
                     },
                 )
@@ -634,103 +485,6 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.state.read_motor_subdivision(int(raw_axis))
                 status = HTTPStatus.OK if result.get("status") == "ok" else HTTPStatus.CONFLICT
                 self._json(status, result)
-                return
-            if path in {"/api/experiment/sine-matrix", "/api/experiment/sine-matrix/status"}:
-                self._json(HTTPStatus.OK, {"status": "ok", "experiment": self.state.experiment_runtime.snapshot()})
-                return
-            if path == "/api/experiment/encoder-poll-capture/status":
-                self._json(HTTPStatus.OK, encoder_poll_capture_routes.status_response(self.state))
-                return
-            if path == "/api/experiment/encoder-auto-return-capture/status":
-                self._json(HTTPStatus.OK, encoder_auto_return_capture_routes.status_response(self.state))
-                return
-            if path in {
-                "/api/experiment/phase1-candidate",
-                "/api/experiment/phase1-candidate/status",
-            }:
-                self._json(HTTPStatus.OK, phase1_candidate_routes.status_response(self.state))
-                return
-            if path in {"/api/experiment/phase1-rate-study", "/api/experiment/phase1-rate-study/status"}:
-                self._json(HTTPStatus.OK, phase1_study_routes.status_response(self.state))
-                return
-            if path == "/api/experiment/phase1-rate-study/archive":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                session_id = query.get("session_id", [None])[0]
-                if session_id is None:
-                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": "session_id is required"})
-                    return
-                status, body = phase1_study_routes.archive_response(self.state, session_id)
-                self._json(status, body)
-                return
-            if path == "/api/experiment/phase1-rate-study/archive/artifact":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                session_id = query.get("session_id", [None])[0]
-                name = query.get("name", [None])[0]
-                if not isinstance(session_id, str) or not isinstance(name, str):
-                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": "session_id and name are required"})
-                    return
-                try:
-                    artifact = self.state.phase1_study_service.archive_artifact_path(session_id, name)
-                except ValueError as error:
-                    self._json(HTTPStatus.BAD_REQUEST, {"status": "error", "message": str(error)})
-                    return
-                except FileNotFoundError as error:
-                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(error)})
-                    return
-                self._file(artifact)
-                return
-            if path in RETIRED_STUDY_PATHS:
-                self._json(HTTPStatus.GONE, RETIRED_STUDY_BODY)
-                return
-            if path == "/api/experiment/motion-duration-study/manifest":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                try:
-                    manifest = self.state.motion_duration_study_archive.read_manifest(
-                        query.get("session_id", [None])[0]
-                    )
-                except FileNotFoundError as exc:
-                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
-                    return
-                self._json(HTTPStatus.OK, {"status": "ok", "manifest": manifest})
-                return
-            if path == "/api/experiment/motion-duration-study/artifact":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                session_id = query.get("session_id", [None])[0]
-                artifact = query.get("path", [None])[0]
-                if not isinstance(session_id, str) or not isinstance(artifact, str):
-                    raise ValueError("session_id and path are required")
-                try:
-                    artifact_path = self.state.motion_duration_study_archive.artifact_path(session_id, artifact)
-                except FileNotFoundError as exc:
-                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
-                    return
-                self._file(artifact_path)
-                return
-            if path == "/api/experiment/motion-speed-ladder/manifest":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                raw_session_id = query.get("session_id", [None])[0]
-                try:
-                    manifest = self.state.motion_speed_ladder_archive.read_manifest(raw_session_id)
-                except FileNotFoundError as exc:
-                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
-                    return
-                self._json(HTTPStatus.OK, {"status": "ok", "manifest": manifest})
-                return
-            if path == "/api/experiment/motion-speed-ladder/artifact":
-                query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
-                session_id = query.get("session_id", [None])[0]
-                artifact = query.get("path", [None])[0]
-                if not isinstance(session_id, str) or not isinstance(artifact, str):
-                    raise ValueError("session_id and path are required")
-                try:
-                    artifact_path = self.state.motion_speed_ladder_archive.artifact_path(
-                        session_id,
-                        artifact,
-                    )
-                except FileNotFoundError as exc:
-                    self._json(HTTPStatus.NOT_FOUND, {"status": "error", "message": str(exc)})
-                    return
-                self._file(artifact_path)
                 return
             if path == "/api/motion-trace":
                 query = parse_qs(urlparse(self.path).query)
@@ -835,9 +589,6 @@ class Handler(BaseHTTPRequestHandler):
     def _do_post(self) -> None:
         self._active_request_id = f"req-{time.time_ns():x}"
         path = urlparse(self.path).path
-        if path in RETIRED_STUDY_PATHS:
-            self._json(HTTPStatus.GONE, RETIRED_STUDY_BODY)
-            return
         if not _is_control_mutation_path(path):
             try:
                 payload = self._read_json()
@@ -904,30 +655,7 @@ class Handler(BaseHTTPRequestHandler):
     def _dispatch_post_request(self, payload: dict[str, Any], path: str) -> None:
         client = self.client_address[0] if self.client_address else None
         try:
-            if path == "/api/experiment/encoder-poll-capture":
-                status, body = encoder_poll_capture_routes.post_response(self.state, payload)
-                self._json(status, body)
-                return
-            if path == "/api/experiment/encoder-auto-return-capture":
-                status, body = encoder_auto_return_capture_routes.post_response(self.state, payload)
-                self._json(status, body)
-                return
-            if path == "/api/experiment/phase1-candidate":
-                status, body = phase1_candidate_routes.post_response(self.state, payload)
-                self._json(status, body)
-                return
-            if path == "/api/experiment/phase1-rate-study":
-                status, body = phase1_study_routes.post_response(self.state, payload)
-                self._json(status, body)
-                return
             if path == "/api/motor/encoder-auto-return":
-                with self.state._motor_command_gate:
-                    if self.state.stationary_capture_reserved():
-                        self._json(HTTPStatus.CONFLICT, {
-                            "status": "error",
-                            "message": "stationary Encoder capture owns CAN polling",
-                        })
-                        return
                 if not {"node_id", "period_ms"} <= set(payload) <= {"node_id", "period_ms", "allow_unsafe_period"}:
                     raise ValueError("payload must contain node_id and period_ms, and may add allow_unsafe_period")
                 status, result = self.state.set_encoder_auto_return(
@@ -937,21 +665,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self._json(status, result)
                 return
-            if path == "/api/experiment/sine-matrix":
-                action = payload.get("action")
-                with self.state._motor_command_gate:
-                    if action == "start":
-                        conflict = self.state.stationary_capture_experiment_conflict()
-                        if conflict is not None:
-                            self._json(HTTPStatus.CONFLICT, conflict)
-                            return
-                        seed = payload.get("seed", time.time_ns() % (2**31))
-                        result = self.state.experiment_runtime.start(seed)
-                    elif action == "cancel":
-                        result = self.state.experiment_runtime.cancel()
-                    else:
-                        raise ValueError("action must be 'start' or 'cancel'")
-            elif path in {
+            if path in {
                 "/api/motor/speed",
                 "/api/motor/speed/claim",
                 "/api/motor/speed/heartbeat",
@@ -1088,14 +802,6 @@ class Handler(BaseHTTPRequestHandler):
                 action_name = payload.get("action")
                 if action_name == "start":
                     waypoints = _parse_motion_waypoints(payload.get("waypoints"))
-                    if "requested_duration_seconds" in payload:
-                        raise ValueError(
-                            "requested_duration_seconds is research-only; use t_ref_seconds"
-                        )
-                    if "experiment_session_id" in payload:
-                        raise ValueError(
-                            "experiment_session_id is not accepted by the operator path API"
-                        )
                     t_ref_seconds = _parse_t_ref_seconds(payload.get("t_ref_seconds"))
                     update_rate_hz, encoder_poll_hz = _parse_path_rates(payload)
                     start_by = request_deadline(self._active_request_id, payload)
@@ -1115,18 +821,10 @@ class Handler(BaseHTTPRequestHandler):
                             "retarget_latest does not apply t_ref_seconds; use action=start "
                             "when both axes are idle, or omit T_ref to replace the active target"
                         )
-                    if "requested_duration_seconds" in payload:
-                        raise ValueError(
-                            "retarget_latest does not accept requested_duration_seconds"
-                        )
                     if "update_rate_hz" in payload:
                         raise ValueError(
                             "retarget_latest uses the currently selected update rate; "
                             "change it separately via /api/motion/position/update-rate"
-                        )
-                    if "experiment_session_id" in payload:
-                        raise ValueError(
-                            "experiment_session_id is not accepted by the operator path API"
                         )
                     waypoints = _parse_motion_waypoints(payload.get("waypoints"))
                     if len(waypoints) != 1:
@@ -1164,9 +862,6 @@ class Handler(BaseHTTPRequestHandler):
                     else False
                 )
                 result = self.state.set_motor_power(enabled, manual_confirmation=manual_confirmation)
-                if result.get("status") == "capture_owns_can":
-                    self._json(HTTPStatus.CONFLICT, result)
-                    return
             elif path == "/api/power/fan":
                 result = self.state.set_fan(self._required_bool(payload, "enabled"))
             elif path == "/api/camera/power":
@@ -1182,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, result)
         except CommandRefused as exc:
             self._json(HTTPStatus.CONFLICT, exc.body())
-        except (KeyError, TypeError, ValueError, GimbalCanError, GpioError, OSError, SweepRuntimeError) as exc:
+        except (KeyError, TypeError, ValueError, GimbalCanError, GpioError, OSError) as exc:
             self._json(
                 HTTPStatus.BAD_REQUEST,
                 {"status": "error", "error": type(exc).__name__, "message": str(exc)},
@@ -1243,33 +938,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if body:
             self.wfile.write(body)
-
-    def _file(self, path: Path) -> None:
-        before = path.lstat()
-        if stat.S_ISLNK(before.st_mode) or not stat.S_ISREG(before.st_mode):
-            raise OSError("download path is not a regular file")
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        source = os.fdopen(descriptor, "rb")
-        opened = os.fstat(source.fileno())
-        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-            source.close()
-            raise OSError("download path changed during open")
-        size = opened.st_size
-        content_type = {
-            ".json": "application/json; charset=utf-8",
-            ".jsonl": "application/x-ndjson; charset=utf-8",
-            ".sha256": "text/plain; charset=utf-8",
-        }.get(path.suffix, "application/octet-stream")
-        self.send_response(HTTPStatus.OK)
-        request_id = getattr(self, "_active_request_id", None)
-        if request_id:
-            self.send_header("X-Request-ID", request_id)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(size))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        with source:
-            shutil.copyfileobj(source, self.wfile, length=1024 * 1024)
 
     def log_message(self, format: str, *args: object) -> None:
         # Successful GETs are polled several times a second and were over 85 % of the journal; keep every other request and notice.

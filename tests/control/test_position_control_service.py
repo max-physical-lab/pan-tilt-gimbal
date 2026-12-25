@@ -32,7 +32,7 @@ class FakeMotionRuntime:
         self.events.append(f"runtime:set_target:{node_id}:{target_degrees}")
         return dict(self.target_result)
 
-    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, allow_retarget=True, requested_by=None, start_by=None):
+    def set_waypoints(self, waypoints, *, requested_duration_seconds=None, requested_by=None, start_by=None):
         self.events.append("runtime:set_waypoints")
         return dict(self.path_result)
 
@@ -60,9 +60,7 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
     runtime = FakeMotionRuntime(events)
     state: dict[str, Any] = {
         "power_on": power_on,
-        "power_off": False,
         "enabled": enabled or {1: True, 2: True},
-        "experiment": (None, None),
         "diagnostics": None,
     }
     lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
@@ -75,11 +73,8 @@ def make_service(*, power_on: bool = True, enabled: dict[int, bool | None] | Non
             motion_runtime=runtime,
             motor_command_gate=RecordingLock("motor", events),
             position_setpoint_gate=RecordingLock("position", events),
-            experiment_gate=RecordingLock("experiment", events),
             power_is_on=lambda: state["power_on"],
-            power_off_in_progress=lambda: state["power_off"],
             can_enabled_snapshot=lambda: dict(state["enabled"]),
-            experiment_owner=lambda: state["experiment"],
             speed_lease_registry=lease_registry,
             record_event=record_event,
             record_path_ends=lambda: events.append("path_ends"),
@@ -106,13 +101,6 @@ def test_single_axis_target_admission_blocks_without_effects_then_records_succes
     assert not any(item.startswith("runtime:") or item.startswith("event:") for item in events)
 
     state["power_on"] = True
-    state["power_off"] = True
-    assert service.set_planned_position_target(1, 12.0) == {
-        "status": "blocked",
-        "node_id": 1,
-        "reason": "motor_power_off_transition_in_progress",
-    }
-    state["power_off"] = False
     state["enabled"][1] = None
     assert service.set_planned_position_target(1, 12.0)["status"] == "blocked"
     state["enabled"][1] = True
@@ -126,14 +114,8 @@ def test_single_axis_target_admission_blocks_without_effects_then_records_succes
     ]
 
 
-def test_waypoint_and_latest_pose_admission_preserve_experiment_and_lease_policy() -> None:
+def test_waypoint_and_latest_pose_admission_preserve_enable_and_lease_policy() -> None:
     service, _runtime, state, events = make_service()
-    state["experiment"] = ("session", "sine_sweep")
-    assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}]) == {
-        "status": "blocked",
-        "reason": "a CAN experiment owns the control channel",
-    }
-    state["experiment"] = (None, None)
     state["enabled"][2] = False
     assert service.set_planned_waypoints([{1: 10.0, 2: 20.0}])["status"] == "blocked"
     state["enabled"][2] = True

@@ -26,9 +26,7 @@ Lyra / Raspberry Pi
 控制程序 `tools/gimbal_control_api.py` 持有 CAN 並直接提供 HTTP API；其他服務都不打開 CAN 序列埠。
 `docs/display-pipeline.md`：TFT 資料來源、刷新、網頁輸出預覽與實機驗證界線。
 
-`src/gimbalctl/` 放 CAN、GPIO、運動規劃和研究流程；`tools/` 放服務入口與其協作者、報表、診斷；`web/` 放面板；`deploy/` 放 systemd units 與發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
-
-Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/gimbal-motion-phase1-study.md)：固定路徑先比較更新率，再固定更新率縮短 `T_ref`。目前 repository 的 operator path API 已提供 `T_ref` 換算與更新率 request contract；這只代表程式實作，不代表已發布或實機驗證。本階段不分析聲音、IMU 或震動，研究流程不增加面板入口。
+`src/gimbalctl/` 放 CAN、GPIO 和運動規劃；`tools/` 放服務入口與其協作者、診斷；`web/` 放面板；`deploy/` 放 systemd units 與發布工具；`docs/servo42d/` 放 SERVO42D 參考；`cad/` 放機構與齒輪產生器。
 
 ## Repo 導覽
 
@@ -36,8 +34,8 @@ Phase 1 姿態到位研究流程見 [`docs/gimbal-motion-phase1-study.md`](docs/
 |---|---|
 | [`AGENTS.md`](AGENTS.md) | 新 agent 的接手順序、操作授權、資料保留與完成標準 |
 | [`docs/README.md`](docs/README.md) | 架構責任圖、子系統文件入口、實機狀態判讀方式 |
-| `src/gimbalctl/` | 領域邏輯，依子套件分層：`can/`、`encoder/`、`motion/`、`phase1/`、`position_stream/`、`sweep/`、`hardware/`、`service/`、`panel/`、`display/`、`telemetry/` |
-| `tools/` | systemd 直接啟動的服務入口（`gimbal_*.py`）與其子套件：`control_runtime/`、`imu_observer/`、`phase1_api/`（API 協作者）、`reports/`（離線報表）、`diagnostics/`（硬體診斷） |
+| `src/gimbalctl/` | 領域邏輯，依子套件分層：`can/`、`encoder/`、`motion/`、`hardware/`、`service/`、`panel/`、`display/`、`telemetry/` |
+| `tools/` | systemd 直接啟動的服務入口（`gimbal_*.py`）與其子套件：`control_runtime/`、`imu_observer/`（協作者）、`diagnostics/`（硬體診斷） |
 | `web/` | Lyra tailnet 面板與 Oscar 本機預覽共用的頁面 |
 | `deploy/` | `deploy.py` 發布工具；`units/`（systemd）、`host-scripts/`、`config/` |
 | `tests/` | 硬體隔離的單元、協定、API 與發布工具測試；子目錄鏡像 `src/gimbalctl/` 與 `tools/` 的領域 |

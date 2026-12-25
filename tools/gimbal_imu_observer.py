@@ -51,7 +51,6 @@ from gimbalctl.hardware.imu_stream import (  # noqa: E402
 
 from gimbalctl.hardware.i2c_budget import read_bus_clock_hz  # noqa: E402
 from gimbalctl.hardware.imu_fifo import STREAM_SETTINGS_FILE, ImuRateSettings, load_rate_settings  # noqa: E402
-from imu_observer.capture import CaptureHandlerMixin  # noqa: E402
 from imu_observer.i2c_driver import I2CDevice, LSM6DS3, _LIBC  # noqa: E402
 from imu_observer.observation_support import (  # noqa: E402
     ApiStatusPoller,
@@ -79,7 +78,7 @@ _LIBC.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
 _LIBC.ioctl.restype = ctypes.c_int
 
 
-class Observer(CaptureHandlerMixin, SamplingMixin):
+class Observer(SamplingMixin):
     def __init__(
         self,
         *,
@@ -87,7 +86,6 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
         journal_path: Path,
         runtime_dir: Path,
         status_path: Path,
-        experiment_root: Path | None = None,
         runtime_identity: dict[str, Any] | None = None,
         stream_host: str = DEFAULT_STREAM_HOST,
         stream_port: int = DEFAULT_STREAM_PORT,
@@ -98,11 +96,11 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
         self.journal = EventJournal(journal_path)
         self.runtime_dir = runtime_dir
         self.status_path = status_path
-        self.experiment_root = experiment_root or Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments")
+        self.state_dir = journal_path.parent
         self.runtime_identity = dict(runtime_identity or {})
         self.stream_host = stream_host
         self.stream_port = stream_port
-        settings_path = settings_path or self.experiment_root.parent / "rate-settings.json"
+        settings_path = settings_path or self.state_dir / "rate-settings.json"
         bus_hz = bus_hz or read_bus_clock_hz()
         stream_settings_path = settings_path.with_name(STREAM_SETTINGS_FILE)
         rate_settings = load_rate_settings(settings_path, ImuRateSettings(), stream_path=stream_settings_path)
@@ -111,18 +109,6 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
         self.stream_server = None
         self.stream_thread: threading.Thread | None = None
         self.stream_error: str | None = None
-        self.capture_request_path = runtime_dir / "experiment-capture-request.json"
-        self.capture_status_path = runtime_dir / "experiment-capture-status.json"
-        self._capture_request_id: str | None = None
-        self._capture_pending_request_id: str | None = None
-        self._capture_pending_status_at = 0.0
-        self._capture_run_id: str | None = None
-        self._capture_session_id: str | None = None
-        self._capture_path: Path | None = None
-        self._capture_file = None
-        self._capture_samples = 0
-        self._capture_buffered_samples = 0
-        self._capture_error: str | None = None
         self.stop_event = threading.Event()
         self.api = ApiStatusPoller(api_url, self.stop_event)
         self.baseline_gyro: tuple[float, float, float] | None = None
@@ -558,8 +544,6 @@ class Observer(CaptureHandlerMixin, SamplingMixin):
             if self.stream_thread is not None:
                 self.stream_thread.join(timeout=2.0)
             self.api.thread.join(timeout=2.0)
-            if self._capture_file is not None:
-                self._finalize_capture("interrupted")
             if sensor is not None:
                 try:
                     sensor.restore()
@@ -575,7 +559,6 @@ def main() -> int:
     parser.add_argument("--journal", type=Path, default=Path(__file__).resolve().parents[1] / "var" / "imu-observer-events.jsonl")
     parser.add_argument("--runtime-dir", type=Path, default=Path("/run/pan-tilt-gimbal-imu-observer"))
     parser.add_argument("--status-file", type=Path, default=Path("/run/pan-tilt-gimbal-imu-observer/status.json"))
-    parser.add_argument("--experiment-root", type=Path, default=Path("/var/lib/pan-tilt-gimbal-imu-observer/experiments"))
     parser.add_argument("--stream-host", default=DEFAULT_STREAM_HOST)
     parser.add_argument("--stream-port", type=int, default=DEFAULT_STREAM_PORT)
     parser.add_argument("--settings-file", type=Path, default=None, help="persisted sensor rate settings")
@@ -591,7 +574,6 @@ def main() -> int:
         journal_path=args.journal,
         runtime_dir=args.runtime_dir,
         status_path=args.status_file,
-        experiment_root=args.experiment_root,
         runtime_identity=runtime_identity,
         stream_host=args.stream_host,
         stream_port=args.stream_port,

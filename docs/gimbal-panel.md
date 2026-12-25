@@ -80,15 +80,15 @@
 - 每次速度命令分別記錄 Pi 等待 CAN 通道、CAN 寫入、轉速讀取與網頁往返時間；最近 64 次的慢命令／未取得轉速讀值供診斷使用。
 - 未回應且目前未運轉的軸採 5 秒退避探測（單次 100 ms）；正在運轉的軸仍每輪完整讀取，避免失去運動觀測與安全處置。
 
-### 位置規劃與研究 API
+### 位置規劃 API
 
 - 速度滑桿保留原有單軸 F6「按住才轉」操作。單軸角度模式與雙軸路徑都由 Pi 本機規劃器執行；瀏覽器送目標，不當控制時鐘。
 - 操作者先為兩軸分別擷取目前 `0x31` Encoder 位置作為相對 0° 參考；不尋找原點、不送 `0x92`。Pan／Tilt 的動態限制可各自設定，未設定時沿用 15°/s、20°/s²、80°/s³；Pan 與 Tilt 同一套模型（Pan 可無限旋轉）：皆無預設角度包絡，僅受 F5 signed 24-bit 座標限制（Pan 6:1 約 ±30719°、Tilt 4:1 約 ±46079°）。位置範圍是軟體限制，不是實體限位或碰撞感測器。
 - 位置規劃 API 接受單軸絕對目標與雙軸連續路徑。路徑最多 64 個 Pan/Tilt waypoint；起點與終點停穩，中間點共用時間軸連續通過，只有軸反向時該軸會在該點停下。Pi 依每軸速度、加速度、jerk 與位置範圍規劃，並用 Encoder 與轉速回讀確認到位。
-- Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可透過 API 設定 100 至 2000 Hz 的指定級距。1000 Hz 以上是新的研究候選，尚未經實機資格驗證，設定值不代表實際達成率。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間以非阻塞方式輪詢 10 Hz 的 `0x32` 速度回讀，最長等待 250 ms，並記錄成功或逾時樣本的 CAN 往返時間，不會因此中斷位置命令。終點仍以同步 Encoder 和速度回讀確認到位；驅動器速度樣本不是 Encoder 速度的連續高頻量測。
-- 若終點讀回確認速度為零、但 Encoder 殘差仍大於 0.35°，控制器會從最新 Encoder 位置重新規劃最多兩次、每次最多 1° 的修正；修正後仍無法停穩就受控失敗。研究使用相同的 0.35° 位置停穩門檻，並另外保留每次實際誤差供分析。
+- Pi 預設以 100 Hz 產生 F5 絕對位置更新；閒置時可透過 API 設定 100 至 2000 Hz 的指定級距。1000 Hz 以上尚未經實機驗證，設定值不代表實際達成率。API 記錄實際 F5 寫入間隔、CAN 寫入耗時、忙碌 tick 與 missed deadline；運動期間以非阻塞方式輪詢 10 Hz 的 `0x32` 速度回讀，最長等待 250 ms，並記錄成功或逾時樣本的 CAN 往返時間，不會因此中斷位置命令。終點仍以同步 Encoder 和速度回讀確認到位；驅動器速度樣本不是 Encoder 速度的連續高頻量測。
+- 若終點讀回確認速度為零、但 Encoder 殘差仍大於 0.35°，控制器會從最新 Encoder 位置重新規劃最多兩次、每次最多 1° 的修正；修正後仍無法停穩就受控失敗。
 - 路徑 API：`POST /api/motion/position/path` 開始路徑或要求同步平滑停止，`GET /api/motion/position/path/status` 讀進度（路徑結束後 `path.state` 只會是 `complete`、`cancelled`、`fault` 或 `power_off`，定下後不因關閉馬達電源而改寫；擷取新參考點後 `path` 為 `null`）；`POST /api/motion/position/update-rate` 設定閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 取得速度回讀 trace。這些操作不出現在控制面板。
-- 控制面板提供每軸靜態目標位置操作，但不提供研究 session 啟動或進度 UI。Phase 1 研究由操作者呼叫 `POST /api/experiment/phase1-rate-study`（舊 `motion-duration-study` 已退役，回 `410 Gone`）；完整實驗流程見 [`gimbal-motion-phase1-study.md`](gimbal-motion-phase1-study.md)。
+- 控制面板提供每軸靜態目標位置操作。
 - 馬達內部位置迴路依 F5 追蹤軌跡，Encoder 到位讀值是馬達軸量測再依齒輪比換算；它不量測影像穩定，也不能消除齒隙。IMU 約 52 Hz，取樣率不足以評估高於 26 Hz 的振動。
 - 位置參考建立後，速度命令、歸零、CAN 使能切換會被擋下，直到動作結束並明確「回到速度控制」。兩模式不會同時向同一軸送命令；停止按鈕在路徑執行時要求雙軸一起平滑減速。
 
@@ -112,7 +112,7 @@
 
 - `pan-tilt-gimbal-imu-observer.service` 在 Pi 開機後獨立常駐，將 LSM6DS3 加速度計與陀螺儀的 ODR 設為操作者選定值（預設 52 Hz，可至 1660 Hz；送往下游與網頁的串流率 `stream_hz` 另存於 `/var/lib/pan-tilt-gimbal-imu-observer/stream-settings.json`，預設 52 Hz，可選 104/208/416 Hz，且不得高於 ODR——獨立成檔是為了讓回滾到不認識 `stream_hz` 的舊版時自動回到 52 Hz，而不是因未知鍵崩潰；設定持久化於 `/var/lib/pan-tilt-gimbal-imu-observer/rate-settings.json`），並唯讀取得 Pan encoder 狀態；它不連 CAN、不送馬達命令、不操作 GPIO17，也不依賴 Pi Camera Module。
 - 即時狀態在 `/run/pan-tilt-gimbal-imu-observer/status.json`；事件與每分鐘健康摘要保存在 `/var/lib/pan-tilt-gimbal-imu-observer/events.jsonl`，服務輸出可用 `journalctl -u pan-tilt-gimbal-imu-observer` 查閱。事件日誌限制為最近 256 筆／4 MiB。
-- 感測器啟動後先等待 0.2 秒再納入判讀；依 ST 的獨立資料就緒旗標分別讀取陀螺儀與加速度計，不要求兩者旗標同時到達，也不讀取尚未更新的暫存值。52 Hz 模式下 observer 以約 104 Hz 輪詢；高於 52 Hz 時改讀 LSM6DS3 硬體 FIFO（每 `batch_ms` 一批，預設 5 ms），以時鐘模型重建每組時間戳，再以三角窗（兩級 boxcar 串接，抗混疊約為單級的兩倍 dB）降採樣成 `stream_hz` 串流（FIFO 模式加速度計固定 ±8 g，因為風扇全速的約 200 Hz 振動會讓 ±2 g 轉換器削頂；輸出晚一個輸出週期出現，時間戳為其峰值權重點）（預設 52 Hz，因此預設下 SSE、基線、分類與所有閘門維持 52 Hz 語意；狀態字串 `sampling_52hz` 是歷史名稱，實際串流率看 `rate.stream_hz`；窗口大小、gap 門檻、基線與發布閘門的頻帶都由 `stream_hz` 推導，`stream_hz=52` 時維持原本的 45–58 Hz）；`GET /history` 供網頁曲線取用，設定變更在實驗或 raw capture 進行中或距上次變更不足 2 秒時回 409。FIFO 模式的 `rate.fifo` 欄位記錄實際組數、批次數、`overruns`（硬體 FIFO 溢位 = 真正掉樣）與量測 ODR；全速原始資料用 `POST /raw-capture`（observer loopback 端點）寫檔，不經 SSE。每秒狀態分別記錄兩種感測器實際收到的新資料頻率、最大取樣間隔、I²C 讀取耗時與資料年齡。若任一通道資料不足或過期，會明確降級，不能當成靜止。
+- 感測器啟動後先等待 0.2 秒再納入判讀；依 ST 的獨立資料就緒旗標分別讀取陀螺儀與加速度計，不要求兩者旗標同時到達，也不讀取尚未更新的暫存值。52 Hz 模式下 observer 以約 104 Hz 輪詢；高於 52 Hz 時改讀 LSM6DS3 硬體 FIFO（每 `batch_ms` 一批，預設 5 ms），以時鐘模型重建每組時間戳，再以三角窗（兩級 boxcar 串接，抗混疊約為單級的兩倍 dB）降採樣成 `stream_hz` 串流（FIFO 模式加速度計固定 ±8 g，因為風扇全速的約 200 Hz 振動會讓 ±2 g 轉換器削頂；輸出晚一個輸出週期出現，時間戳為其峰值權重點）（預設 52 Hz，因此預設下 SSE、基線、分類與所有閘門維持 52 Hz 語意；狀態字串 `sampling_52hz` 是歷史名稱，實際串流率看 `rate.stream_hz`；窗口大小、gap 門檻、基線與發布閘門的頻帶都由 `stream_hz` 推導，`stream_hz=52` 時維持原本的 45–58 Hz）；`GET /history` 供網頁曲線取用，設定變更在 raw capture 進行中或距上次變更不足 2 秒時回 409。FIFO 模式的 `rate.fifo` 欄位記錄實際組數、批次數、`overruns`（硬體 FIFO 溢位 = 真正掉樣）與量測 ODR；全速原始資料用 `POST /raw-capture`（observer loopback 端點）寫檔，不經 SSE。每秒狀態分別記錄兩種感測器實際收到的新資料頻率、最大取樣間隔、I²C 讀取耗時與資料年齡。若任一通道資料不足或過期，會明確降級，不能當成靜止。
 - 判讀是不同感測器的證據，不是動作原因：encoder 變化代表馬達回報的軸位置有變；IMU 變化而 encoder 不變，可能是支架／感測器被移動、震動，或 encoder 未涵蓋的 yaw，不能直接歸咎於人手或馬達。
 - 穩態基準只在 IMU 讀值連續、Pan encoder 在線且穩定時建立。較大的固定 gyro 平均值會標示為「偏移或持續旋轉無法區分」，不會誤報為正在移動；6 軸 IMU 沒有絕對 yaw 參考。
 - Encoder 移動事件會記錄觸發前後的原始計數、每秒讀值、速度／CAN／GPIO 控制狀態和事件淨位移；encoder 暫時離線時，事件保持未結束，直到資料恢復後才判斷停止，避免把「失去讀值」誤寫成「停止移動」。

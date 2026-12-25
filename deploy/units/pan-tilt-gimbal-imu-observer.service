@@ -12,7 +12,7 @@ Group=chenliangyu
 SupplementaryGroups=i2c
 WorkingDirectory=/opt/pan-tilt-gimbal/current
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py --api-url http://100.99.30.38:8765/api/status --journal /var/lib/pan-tilt-gimbal-imu-observer/events.jsonl --runtime-dir /run/pan-tilt-gimbal-imu-observer --status-file /run/pan-tilt-gimbal-imu-observer/status.json --experiment-root /var/lib/pan-tilt-gimbal-imu-observer/experiments --stream-host 127.0.0.1 --stream-port 8767
+ExecStart=/usr/bin/python3 /opt/pan-tilt-gimbal/current/tools/gimbal_imu_observer.py --api-url http://100.99.30.38:8765/api/status --journal /var/lib/pan-tilt-gimbal-imu-observer/events.jsonl --runtime-dir /run/pan-tilt-gimbal-imu-observer --status-file /run/pan-tilt-gimbal-imu-observer/status.json --stream-host 127.0.0.1 --stream-port 8767
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=12s

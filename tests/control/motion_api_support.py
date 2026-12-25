@@ -64,52 +64,10 @@ def _mutation_headers(owner_id: str = TEST_CONTROL_OWNER_ID, *, shifted_ms: int 
     }
 
 
-def _preflight_api_with_fake_owner(bus):
-    api = bare_api()
-    api.io_lock = threading.Lock()
-    api._active_speed_nodes = lambda: []
-    metrics = SimpleNamespace(
-        axes={
-            axis: SimpleNamespace(
-                auto_return_state="disabled",
-                auto_return_uncertain=False,
-                auto_return_period_ms=None,
-            )
-            for axis in (1, 2)
-        }
-    )
-    feedback = SimpleNamespace(axis_to_node={1: 1, 2: 2}, metrics=lambda: metrics)
-    api._can_session.owner = SimpleNamespace(running=True, encoder_feedback=feedback)
-    api.bus_session = lambda: nullcontext(bus)
-    return api
-
-
 def bare_api() -> ApiState:
     api = object.__new__(ApiState)
     api._motor_command_gate = threading.RLock()
     api._position_setpoint_gate = threading.RLock()
-    api._experiment_lock = threading.RLock()
-    api._power_off_in_progress = False
-    api._experiment_session_id = None
-    api._experiment_motion_mode = None
-    idle_capture = SimpleNamespace(
-        status=lambda: SimpleNamespace(as_dict=lambda: {
-            "state": "idle",
-            "evidence": None,
-            "finalization": None,
-            "disable_acknowledged": {},
-        })
-    )
-    api.stationary_encoder_capture = idle_capture
-    api.auto_return_encoder_capture = idle_capture
-    api.encoder_capture_coordinator = control_api_module.EncoderCaptureCoordinator(
-        control_api_module.EncoderCaptureCoordinatorPorts(
-            motor_command_gate=api._motor_command_gate,
-            polling_capture=lambda: api.stationary_encoder_capture,
-            auto_return_capture=lambda: api.auto_return_encoder_capture,
-            record_event=lambda *args, **kwargs: api._record_event(*args, **kwargs),
-        )
-    )
     api._can_session = FakeCanSession()
     api._can_enabled_lock = threading.Lock()
     api._can_enabled_cache = {1: True, 2: True}
@@ -348,8 +306,6 @@ def _serve_api(state: object) -> tuple[ThreadingHTTPServer, Thread, str]:
 def _fake_auto_return_api() -> tuple[ApiState, list[tuple[int, int]]]:
     api = object.__new__(ApiState)
     api._motor_command_gate = threading.RLock()
-    api._experiment_lock = threading.RLock()
-    api._experiment_session_id = None
     api._mutation_idempotency = MutationIdempotencyGate(TEST_CONTROL_OWNER_ID)
     api.motion_runtime = SimpleNamespace(has_active_motion=lambda: False)
     api._active_speed_nodes = lambda: []

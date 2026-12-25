@@ -28,9 +28,8 @@ POSITION_KEEPALIVE_SECONDS = 0.5
 # (see f5_feedforward). Keep a slow ramp only for passive endpoint keepalives.
 POSITION_F5_ACCELERATION = F5_STREAM_ACCELERATION
 POSITION_F5_HOLD_ACCELERATION = 2
-# The experiment keeps a strict 0.20-degree accuracy verdict. The controller
-# settles within 0.25 degrees; a stationary residual above that threshold gets
-# at most two encoder-based corrections, each bounded to a 1-degree error.
+# The reported accuracy verdict; settling itself accepts the looser
+# POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES.
 POSITION_TRACKING_TOLERANCE_DEGREES = 0.20
 POSITION_FEEDBACK_INTERVAL_SECONDS = 0.1
 

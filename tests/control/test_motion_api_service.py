@@ -119,10 +119,10 @@ def test_the_api_unit_has_time_to_stop_and_what_the_can_owner_and_the_camera_swi
     unit = (root / "deploy" / "units" / "pan-tilt-gimbal-api.service").read_text(encoding="utf-8")
     settings = dict(line.split("=", 1) for line in unit.splitlines() if "=" in line and not line.startswith("#"))
 
-    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 75.0
+    assert control_api_module.API_SHUTDOWN_EXPLICIT_WAIT_BUDGET_SECONDS == 30.0
     assert settings["TimeoutStopSec"] == "90"
     docs = (root / "docs" / "gimbal-can.md").read_text(encoding="utf-8")
-    assert "TimeoutStopSec=90" in docs and "75 秒" in docs
+    assert "TimeoutStopSec=90" in docs and "30 秒" in docs
     assert settings["LimitRTPRIO"] == "30" and settings["KillMode"] == "control-group"
     assert set(settings["SupplementaryGroups"].split()) == {"dialout", "gpio"}
     # Each of these makes systemd set NoNewPrivileges for a service that does not run as root, and sudo then refuses.
@@ -159,9 +159,6 @@ def _recycling_api(drop):
     api._can_failure_streak = state_constants.CAN_RECOVERY_FAILURES
     api._can_transport_state = "degraded"
     api._motor_command_gate = threading.Lock()
-    api._experiment_lock = threading.Lock()
-    api._experiment_session_id = None
-    api._experiment_motion_mode = None
     api.io_lock = threading.Lock()
     api.events = []
     api._record_event = lambda name, **kwargs: api.events.append((name, kwargs))

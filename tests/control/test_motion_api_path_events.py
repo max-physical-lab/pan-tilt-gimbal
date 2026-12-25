@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from contextlib import nullcontext
 from http import HTTPStatus
 from pathlib import Path
@@ -23,7 +24,6 @@ from control_runtime.control_event_journal import ControlEventJournal
 from gimbal_control_api import ApiState
 from gimbalctl.can.errors import CanTimeout
 from gimbalctl.hardware.gpio import GpioState
-from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus
 from gimbalctl.service.release_identity import PROCESS_INSTANCE_ID
 from waiting import join
 
@@ -55,18 +55,20 @@ def _with_event_file(api: ApiState, path: Path) -> ApiState:
 def _looped_api(path: Path, monkeypatch: pytest.MonkeyPatch, *, drives_answer: bool = True) -> ApiState:
     """The real control loop on simulated drives that go exactly where the last F5 frame sent them."""
 
-    def capture(runtime: Any, _bus: object, node_id: int, **_kwargs: object) -> tuple[Any, Any, Any]:
+    def read_encoder(node_id: int, **_kwargs: object) -> SimpleNamespace:
         if not drives_answer:
             raise CanTimeout("drive did not answer")
-        counts = runtime.hold_setpoint(node_id).target_coordinate_counts
-        cycle = SimpleNamespace(status=MotionReadbackCycleStatus.PARTIAL)
-        return SimpleNamespace(axis=counts, request_attempts=1), SimpleNamespace(rpm=0), cycle
+        counts = api.motion_runtime.hold_setpoint(node_id).target_coordinate_counts
+        return SimpleNamespace(axis=counts, request_attempts=1, raw_frame=SimpleNamespace(received_at_monotonic=time.monotonic()))
 
-    monkeypatch.setattr(state_motion_loop, "capture_motion_feedback_cycle", capture)
     monkeypatch.setattr(state_motion_loop, "POSITION_SETTLE_FEEDBACK_GRACE_SECONDS", 0.05)
     api = _with_event_file(_paced_api(LoopPacer()), path)
     api.runtime_identity = {"process_instance_id": PROCESS_INSTANCE_ID}
-    api.bus_session = lambda: nullcontext(SimpleNamespace(send_speed=lambda *_args, **_kwargs: None))
+    api.bus_session = lambda: nullcontext(SimpleNamespace(
+        send_speed=lambda *_args, **_kwargs: None,
+        read_encoder=read_encoder,
+        read_speed=lambda *_args, **_kwargs: SimpleNamespace(rpm=0),
+    ))
     api._write_position_setpoint = lambda *_args: None
     api._mark_can_failure = lambda _error: None
     return api
@@ -75,9 +77,8 @@ def _looped_api(path: Path, monkeypatch: pytest.MonkeyPatch, *, drives_answer: b
 def _make_closable(api: ApiState) -> None:
     """Everything close() stops besides the control loop, as no-ops."""
 
-    api._shutdown_started_at = None
-    api.experiment_runtime = SimpleNamespace(close=lambda **_kwargs: None)
-    api._request_orderly_can_owner_close = lambda: None
+    api._shutdown_workers_stopped = False
+    api._drop_bus = lambda: None
     api._speed_trace = SimpleNamespace(request_stop=lambda: None, join=lambda *_args: None)
     for name in ("_safety", "_motor_power", "_status", "_health"):
         setattr(api, f"{name}_stop", threading.Event())
@@ -155,15 +156,15 @@ def test_a_stopped_path_ends_as_stopped_and_names_who_asked(tmp_path: Path, monk
 
     def stopped() -> bool:
         if api.motion_runtime.has_trajectory_in_progress() and not _rows(events, "planned_position_stop_requested"):
-            api.stop_planned_position(1, source="phase1_study")
+            api.stop_planned_position(1)
         return bool(_rows(events, ENDED))
 
     _run_loop_until(api, stopped)
     (stop,) = _rows(events, "planned_position_stop_requested")
-    assert (stop["source"], stop["details"]["path_id"]) == ("phase1_study", path_id)
+    assert (stop["source"], stop["details"]["path_id"]) == ("operator_panel", path_id)
     (end,) = _rows(events, ENDED)
     assert (end["reason"], end["details"]["outcome"], end["details"]["ended_by"]) == (
-        "stop_requested", "stopped", "phase1_study",
+        "stop_requested", "stopped", "operator_panel",
     )
     assert end["details"]["path_id"] == path_id
     assert set(end["details"]["final_encoder_position_deg"]) == {"1", "2"}

@@ -31,7 +31,6 @@ class CanFrame:
     arbitration_id: int
     data: bytes
     received_at_monotonic: float | None = field(default=None, compare=False)
-    request_started_at_monotonic: float | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

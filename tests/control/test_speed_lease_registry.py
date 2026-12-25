@@ -65,21 +65,6 @@ def test_expired_axes_and_safety_payload_use_one_snapshot_time() -> None:
     }
 
 
-def test_compare_and_clear_is_atomic_and_does_not_clear_a_newer_command() -> None:
-    registry = make_registry()
-    registry.claim(1)
-    registry.set_command(1, 5, now=40.0, angular_velocity_rad_s=0.1)
-    first = registry.snapshot(1)
-    registry.set_command(1, 7, now=40.1, angular_velocity_rad_s=0.2)
-    second = registry.snapshot(1)
-
-    assert not registry.clear_many_if_unchanged({1: first, 2: registry.snapshot(2)})
-    assert registry.snapshot(1) == second
-    assert registry.clear_many_if_unchanged({1: second, 2: registry.snapshot(2)})
-    assert registry.snapshot(1).speed_rpm == 0
-    assert registry.snapshot(1).generation == second.generation
-
-
 def test_registry_rejects_unknown_axes_and_invalid_configuration() -> None:
     with pytest.raises(ValueError, match="positive"):
         SpeedLeaseRegistry((1,), lease_seconds=0)

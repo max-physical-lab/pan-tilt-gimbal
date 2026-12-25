@@ -10,7 +10,6 @@ from control_runtime.state_constants import (
     AUTOMATIC_MOTOR_POWER_CUT,
     AXES,
     CAN_STATUS_TIMEOUT,
-    EXPERIMENT_CAN_WRITE_TIMEOUT,
     MOTION_TRACE_MAX_SAMPLES,
     MOTION_TRACE_READ_ERROR_BACKOFF_SECONDS,
     MOTION_TRACE_SAMPLE_INTERVAL,
@@ -30,7 +29,6 @@ from gimbalctl.can.frames import DEFAULT_ENCODER_COUNTS_PER_REVOLUTION
 from gimbalctl.hardware.gpio import GpioError
 from gimbalctl.motion.axis_calibration import motor_rpm_to_platform_degrees_per_second, platform_scale_payload
 from gimbalctl.motion.speed_units import motor_rpm_to_platform_rad_s
-from gimbalctl.sweep.runtime_limits import F5_ACCELERATION, F6_ACCELERATION
 
 
 class ApiStateSpeedSafetyMixin:
@@ -65,10 +63,8 @@ class ApiStateSpeedSafetyMixin:
         else:
             self._speed_trace.wake()
 
-    def _clear_speed_leases(self, *, stop_trace: bool = False) -> None:
+    def _clear_speed_leases(self) -> None:
         self.speed_lease_registry.clear(AXES)
-        if stop_trace:
-            self._clear_motion_sample_window()
 
     def _clear_motion_sample_window(self) -> None:
         self._speed_trace.clear_sample_window()
@@ -180,7 +176,6 @@ class ApiStateSpeedSafetyMixin:
             SpeedMotionTracePorts(
                 axes=tuple(AXES),
                 lease_snapshot=lambda node_id: self.speed_lease_registry.snapshot(node_id),
-                experiment_active=self._experiment_active,
                 motion_active=lambda: self.motion_runtime.has_active_motion(),
                 control_priority_is_set=lambda: self._control_priority.is_set(),
                 io_lock=self.io_lock,
@@ -202,10 +197,6 @@ class ApiStateSpeedSafetyMixin:
                 encoder_counts_per_revolution=DEFAULT_ENCODER_COUNTS_PER_REVOLUTION,
             ),
         )
-
-    def _experiment_active(self) -> bool:
-        with self._experiment_lock:
-            return self._experiment_session_id is not None
 
     def motion_trace_snapshot(self, *, limit: int = 512, node_id: int | None = None) -> dict[str, Any]:
         return self._speed_trace.snapshot(limit=limit, node_id=node_id)
@@ -378,40 +369,17 @@ class ApiStateSpeedSafetyMixin:
         """
 
         last_error: str | None = None
-        experiment_lock = getattr(self, "_experiment_lock", None)
-        if experiment_lock is None:
-            experiment_active = bool(getattr(self, "_experiment_session_id", None))
-        else:
-            with experiment_lock:
-                experiment_active = bool(getattr(self, "_experiment_session_id", None))
-        if experiment_lock is None:
-            experiment_motion_mode = getattr(self, "_experiment_motion_mode", None)
-        else:
-            with experiment_lock:
-                experiment_motion_mode = getattr(self, "_experiment_motion_mode", None)
-        position_experiment_active = experiment_active and experiment_motion_mode == "position"
-        stop_acceleration = F6_ACCELERATION if experiment_active and 1 in node_ids else SPEED_ACCELERATION
         for attempt in range(1, STOP_VERIFY_ATTEMPTS + 1):
             try:
                 with self.io_lock:
                     with self.bus_session() as bus:
                         for node_id in node_ids:
-                            if position_experiment_active and node_id == 1:
-                                self._send_position_setpoint(
-                                    bus,
-                                    node_id=node_id,
-                                    target_counts=0,
-                                    speed_rpm=0,
-                                    acceleration=F5_ACCELERATION,
-                                    write_timeout=EXPERIMENT_CAN_WRITE_TIMEOUT,
-                                )
-                            else:
-                                bus.send_speed(
-                                    node_id,
-                                    speed_rpm=0,
-                                    clockwise=False,
-                                    acceleration=stop_acceleration,
-                                )
+                            bus.send_speed(
+                                node_id,
+                                speed_rpm=0,
+                                clockwise=False,
+                                acceleration=SPEED_ACCELERATION,
+                            )
                         readbacks = {
                             node_id: self._read_speed_with_retries(bus, node_id)[0]
                             for node_id in node_ids

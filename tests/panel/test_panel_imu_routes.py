@@ -18,7 +18,7 @@ from waiting import LONGER_THAN_A_STOP
 
 class RefusingObserver(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
-        body = json.dumps({"status": "error", "message": "an experiment is running; rates cannot change now"}).encode()
+        body = json.dumps({"status": "error", "message": "a raw capture is in progress; rates cannot change now"}).encode()
         self.send_response(409)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -67,7 +67,7 @@ def test_the_observers_refusal_reaches_the_browser_with_its_status_and_reason() 
     with running_server(RefusingObserver) as observer, running_server(PanelHandler) as panel:
         panel.imu_stream_url = f"http://127.0.0.1:{observer.server_port}/stream"  # type: ignore[attr-defined]
         status, document = _call(f"http://127.0.0.1:{panel.server_port}/api/imu/settings", b'{"odr_hz":104}')
-        assert status == 409 and "experiment" in document["message"]
+        assert status == 409 and "raw capture" in document["message"]
 
 
 @pytest.mark.parametrize(

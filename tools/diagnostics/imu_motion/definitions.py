@@ -15,7 +15,6 @@ MUTATING_API_PATHS = frozenset(
         "/api/motor/zero",
         "/api/motor/enable",
         "/api/power/motor",
-        "/api/experiment/sine-matrix",
     }
 )
 IMU_ADDRESS = "0x6b"

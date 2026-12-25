@@ -48,8 +48,10 @@ def test_settling_tolerance_accepts_or_corrects_static_encoder_residual(
             coordinate_counts=target_counts + encoder_residual_counts,
             speed_rpm=0,
             now=now + 0.1 * (index + 1),
+            encoder_received_at=now + 0.1 * (index + 1) - 0.002,
         )
 
+    assert runtime.encoder_trace_snapshot(1)["samples"][-1]["monotonic"] == pytest.approx(now + 0.398)
     expected_error = -encoder_residual_counts / runtime._axes[1].profile.position_counts_per_platform_degree
     assert POSITION_TRACKING_TOLERANCE_DEGREES == 0.20
     assert POSITION_TRACKING_SETTLE_TOLERANCE_DEGREES == 0.35

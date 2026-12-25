@@ -173,22 +173,17 @@ class PlannedMotionReferenceManagementMixin:
         destinations: Sequence[Mapping[int, float]],
         *,
         requested_duration_seconds: float | None = None,
-        allow_retarget: bool = True,
         now: float | None = None,
         requested_by: str | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
         """Plan and start one synchronized route through exact Pan/Tilt points."""
 
-        if not isinstance(allow_retarget, bool):
-            raise ValueError("allow_retarget must be a boolean")
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
         with self._lock:
             if self._position_controller.owns_path:
-                if not allow_retarget:
-                    raise ValueError("active path replacement is disabled for experiment-owned motion")
                 result = self._position_controller.replace_active_path(
                     self._axes,
                     destinations,

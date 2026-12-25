@@ -99,7 +99,7 @@ def test_extra_keys_in_the_rate_file_are_tolerated_on_load(tmp_path) -> None:
 def test_the_reference_rate_reproduces_the_original_constants() -> None:
     timing = StreamTiming(52)
     assert (timing.rate_window_samples, timing.summary_window_samples) == (104, 104)
-    assert (timing.baseline_window_samples, timing.edge_samples, timing.capture_flush_samples) == (520, 40, 52)
+    assert (timing.baseline_window_samples, timing.edge_samples) == (520, 40)
     assert timing.gate_band_hz == (45.0, 58.0)
     assert timing.probe_samples == 20 and timing.gate_gap_seconds == 1.5 / 52
 
@@ -107,7 +107,7 @@ def test_the_reference_rate_reproduces_the_original_constants() -> None:
 def test_faster_streams_scale_every_count_with_the_rate() -> None:
     timing = StreamTiming(208)
     assert (timing.rate_window_samples, timing.baseline_window_samples) == (416, 2080)
-    assert (timing.edge_samples, timing.capture_flush_samples, timing.probe_samples) == (160, 208, 208)
+    assert (timing.edge_samples, timing.probe_samples) == (160, 208)
     low, high = timing.gate_band_hz
     assert low == pytest.approx(211.1 * 0.85, rel=1e-3) and high == pytest.approx(211.1 * 1.15, rel=1e-3)
     assert timing.gap_seconds == pytest.approx(1.5 / 211.1, rel=1e-3)
@@ -226,15 +226,11 @@ def test_a_sensor_rate_below_the_stream_rate_is_refused_with_the_reason(control_
     assert instance.rate_settings.odr_hz == 1660
 
 
-def test_changes_are_refused_during_raw_capture_a_live_experiment_and_right_after_a_change(control_server) -> None:
+def test_changes_are_refused_during_raw_capture_and_right_after_a_change(control_server) -> None:
     instance, base = control_server
     instance._raw_request = 5.0
     assert _call(f"{base}/settings", {"stream_hz": 104})[0] == 409
     instance._raw_request = None
-    instance.api.snapshot = lambda: ({"gimbal": {"experiment": {"state": "running"}}}, [], None)
-    status, document = _call(f"{base}/settings", {"stream_hz": 104})
-    assert status == 409 and "experiment" in document["message"]
-    instance.api.snapshot = lambda: ({"gimbal": {"experiment": {"state": "idle"}}}, [], None)
     assert _call(f"{base}/settings", {"stream_hz": 104})[0] == 200
     status, document = _call(f"{base}/settings", {"stream_hz": 208})
     assert status == 409 and "just changed" in document["message"]

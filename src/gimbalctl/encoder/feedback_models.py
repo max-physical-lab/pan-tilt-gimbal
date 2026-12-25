@@ -157,17 +157,3 @@ class AxisFeedbackMetrics:
 class FeedbackMetrics:
     receive: CanRxMetrics
     axes: Mapping[int, AxisFeedbackMetrics]
-
-
-@dataclass(frozen=True)
-class EncoderAxisSampleWindow:
-    """Loss-explicit snapshot of one axis after a software receive cursor."""
-
-    axis: int
-    node_id: int
-    after_sequence: int
-    oldest_sequence: int | None
-    latest_sequence: int
-    ring_overwrites: int
-    missing_sequences: int
-    samples: tuple[EncoderSample, ...]

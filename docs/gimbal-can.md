@@ -78,7 +78,8 @@ repo 定義兩種互相獨立的馬達控制：
   GPIO27（實體 Pin 13）
   已接 IMU 的 INT1；目前 IMU observer 尚未使用這條中斷線，軟體不得把 GPIO27 設成輸出。
 - 每顆 SERVO42D 另有 CAN `0xF3` 使能／放鬆：`0x01` 是保持力矩，`0x00`
-  是放鬆。這個控制只在 GPIO17 已供電時可用。
+  是放鬆。這個控制只在 GPIO17 已供電時可用。放鬆後平台可能因重力移動：負載或配重改變後，
+  第一次放鬆要有人在旁確認沒有下墜、可見移動或線材受力。
 - 運動命令回覆模式（`0x8C`）：兩軸設為不回覆（`none`）。2026-10-07 實測：此模式只停掉
   F4/F5/F6（含其停止形式）的 ACK／完成回報；讀取、`0xF3`、`0x01`、`0x82`、`0x8C` 仍回覆；
   設定寫入快閃記憶體、GPIO17 斷電重開後仍保留，因此是一次性設定，不可在每條路徑前後切換。
@@ -124,7 +125,7 @@ repo 提供 `pan-tilt-gimbal-gpio-safe-off.service`，在開機時把 GPIO17 設
 `tools/gimbal_panel.py` 在 Oscar 上提供網頁並透過 Tailscale 轉送 API。
 頁面包含：通常保持開啟的馬達電源（維護選項中才提供明確斷電）、Pi 主機板散熱模式（GPIO18 獨立服務）、
 每軸 CAN 保持／放鬆、角速度與靜態目標位置兩種互斥操作模式、停止、目前位置設為座標零點、狀態讀取，
-以及不錄影的 camera module 即時畫面開／關。目標位置模式使用 Pi 端位置規劃器；研究 session 不由面板啟動。
+以及不錄影的 camera module 即時畫面開／關。目標位置模式使用 Pi 端位置規劃器。
 它不控制 Nikon Pan-Tilt Gimbal；camera module 只提供 live view。
 
 狀態依手冊分開呈現：
@@ -144,9 +145,9 @@ SERVO42D 主動回傳透過 `configure_auto_return(node_id, period_ms=...)` 設�
 
 GPIO17 讀回為低時，API 可正常啟動或關閉，不會為了 reconcile 自動供電。此時硬體不一定能回覆 0x01，因此軸狀態維持 `unknown`；這不是「已停用」的證據。GPIO17 讀回為高後，`ApiState.bus_session()` 在 `io_lock → 同一個 CAN owner → feedback config lock → RX transaction` 的鎖順序內，對未知／不確定軸送出 `period_ms=0` 並等成功 ACK，之後才恢復 polling。明確開啟 GPIO17 的 API 路徑也會啟動或重用同一 owner 並執行此 reconcile；它不會另開 CAN 讀取者。
 
-SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑。關閉一開始就要求 stationary Encoder capture 停止輪詢，並在背景封存；capture 收尾和 runtime／worker shutdown 並行，不會把最多約 20 秒的封存時間加到停止期限。GPIO17 高時，owner 關閉會先為所有非 `disabled` 軸送出停用命令並等 ACK；若失敗，保留 RX、bus 和 owner 參照，重試總窗口最多 2.5 秒。保守 shutdown 預算為：三個 runtime close 各最多 15 秒、planned-motion settle 最多 15 秒、worker joins 合計最多 7.5 秒、首次兩軸 disable／ACK 最多按 3 秒計、重試窗口 2.5 秒，以及最後一次在途 close 預留最多 1.9 秒並向上取整為 2 秒，合計 75 秒。CAN owner reaper 也從 shutdown 起算 75 秒；capture worker 未結束時不會拆 owner 或 bus。這為 repo unit 設定的 90 秒 `TimeoutStopSec` 保留至少 15 秒餘裕，還不含持鎖中的請求、CAN transaction 和 HTTP worker drain。
+SIGTERM 會進入與 KeyboardInterrupt 相同的收尾路徑：先停止規劃位置移動並等它停穩，再停 worker，最後關閉 CAN owner。GPIO17 高時，owner 關閉會先為所有非 `disabled` 軸送出停用命令並等 ACK；若失敗，保留 RX、bus 和 owner 參照，重試總窗口最多 2.5 秒。保守 shutdown 預算為：planned-motion settle 最多 15 秒、worker joins 合計最多 7.5 秒、首次兩軸 disable／ACK 最多按 3 秒計、重試窗口 2.5 秒，以及最後一次在途 close 預留最多 1.9 秒並向上取整為 2 秒，合計 30 秒，還不含持鎖中的請求、CAN transaction 和 HTTP worker drain。
 
-`pan-tilt-gimbal-api.service` 設為 `TimeoutStopSec=90`，為上述 75 秒的保守明確等待留出 15 秒餘裕。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
+`pan-tilt-gimbal-api.service` 設為 `TimeoutStopSec=90`，為上述 30 秒的保守明確等待留出 60 秒餘裕。90 秒也不是硬上限：systemd 到期強制終止，或 lock、在途 CAN transaction、HTTP worker drain 超時，都不代表 clean close。GPIO17 低時則記錄並保留 `unknown` 後釋放 RX／bus，不聲稱裝置設定已確認停用。重試期限用完仍沒有 ACK，shutdown 結果是不確定。自動回傳頻率受驅動器、CAN 仲裁和其他同 ID 回覆影響，設定週期不等於實際收到週期。
 
 `ApiState.bus_session()` 會在同一個 `SlcanBus` 上組裝並管理 `CanOwnerRuntime`、單一 `CanRxDispatcher`、`EncoderFeedback` 和有界 TX 入口；沒有第二個序列埠讀取者。唯一的額外程序是 F5 定時子程序（`src/gimbalctl/can/f5_pacer.py`）：它繼承同一個 tty fd，只負責寫入；附掛期間是唯一的寫入者，`SlcanBus.send` 會把每一幀 relay 給它。非唯讀 opcode（0x00、0x01、0x30–0x3F 以外）會先 fence 該節點已排入的串流幀。子程序在 `drop()` 中先於 owner 與 bus 關閉，因為它持有 fd 的期間 flock 不會釋放，bus 無法重開。設計與失效語意見 [`gimbal-motion-control-design.md`](gimbal-motion-control-design.md)。無子程序時（`GIMBAL_F5_PACER=0` 或啟動失敗），每個位置 tick 先發最新 F5，再記錄前一筆已收 Encoder 快照，最後才盡力排下一筆 0x35 輪詢；有子程序時，F5 已提前排入，迴圈每趟只做遙測與輪詢（路徑帶 `encoder_poll_hz` 時，輪詢改由 pacer 隨 F5 寫出，迴圈不再用 timer 輪詢該路徑的軸）。timer 輪詢遇到 TX 忙碌會立即丟棄；輪詢寫入預算最多佔該 tick 週期 10%，並且不超過距下一 tick 餘裕的一半；每軸最多一筆輪詢待回覆。預算不足時不發 query。SLCAN 的 TX lock 等待和實際寫入共用 caller timeout。此快照是可追溯 telemetry，沒有回饋到 trajectory planner，不能稱作閉迴路控制。RX 執行緒持續分派 0x35，狀態與原始實驗讀值保留實收 UTC／monotonic 時間、序號、來源和 age。F5 和輪詢寫入耗時由 TX snapshot 分開統計。
 
@@ -154,7 +155,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 位置軸在移動期間也會把 owner ring 中新收到的 `EncoderSample` 寫入 motion encoder trace；同一 CAN owner 內依 0x35 sequence 去重，保留 CAN RX 的 `received_at_monotonic`，並另記程式觀察時間與非負 `sample_age_seconds`，不把延遲排隊的舊樣本偽裝成即時資料，也不設新鮮度拒收門檻。poll 與 auto-return 都走此接收路徑，trace 保留原始 `source` 和來源 sequence。這些 0x35 row 是另一種 telemetry：0x35 累計值不受 0x92 歸零影響，與 0x31 控制座標沒有已知偏移，因此只用相鄰 raw count 推算 Encoder 角速度，不計算位置誤差或速度跟隨誤差，也不參與 planner、到位或停穩判定。現有 0x31 讀回仍負責 endpoint correction 與 settle 確認；motion trace 的 `sample_kind` 用來區分兩種證據。
 
-這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的最大實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 和靜止 raw-frame capture API 已部署在 Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）。2026-10-04 已完成一輪靜止雙軸 50 ms auto-return capture；實測資料和限制見 `TODO/01`（已在 commit d1b4545 移除，可從 git history 查詢）的 canary 記錄。此結果只驗證該次靜止設定／接收封存／停用流程，不證明 CAN 線上完整 RX、動態 F5 負載或 polling/auto-return A/B。
+這些是軟體架構和測試契約，不代表 Lyra 上 0x35 polling 的最大實測率、CAN 頻寬餘裕或高刷新位置追蹤已通過。owner-backed `POST /api/motor/encoder-auto-return` 設定／讀回 endpoint 已部署在 Lyra control-runtime release `eeaf0fa…`（source `22dc9f47df27fa22871eb677d22b96d6ad19401c`）。2026-10-04 已完成一輪靜止雙軸 50 ms auto-return capture；實測資料和限制見 `TODO/01`（已在 commit d1b4545 移除，可從 git history 查詢）的 canary 記錄。此結果只驗證該次靜止設定／接收封存／停用流程，不證明 CAN 線上完整 RX、動態 F5 負載或 polling/auto-return A/B。
 
 ### Auto-return 操作 API 與實際回讀
 
@@ -164,7 +165,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 {"node_id": 1, "period_ms": 20}
 ```
 
-`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 或 4 到 65535 的整數（1–3 ms 會與主機 F5 在同一個 CAN ID 上碰撞，見上方「同 ID 單一發話者原則」；請求可選加 `allow_unsafe_period: true` 才放行，僅供刻意重現故障）。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有研究 session、規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
+`node_id` 僅接受軸 1 或 2；`period_ms` 是 0 或 4 到 65535 的整數（1–3 ms 會與主機 F5 在同一個 CAN ID 上碰撞，見上方「同 ID 單一發話者原則」；請求可選加 `allow_unsafe_period: true` 才放行，僅供刻意重現故障）。正值透過既有 `EncoderFeedback.configure_auto_return()` 發送 SERVO42D `0x01` 設定 `0x35` 主動回傳，`0` 表示要求停用。API 先確認沒有規劃位置移動或速度租約，且 GPIO17 馬達供電已開；BUS 忙碌或互鎖不符合會回報 conflict/busy，不執行設定。成功回覆表示驅動器已確認設定命令，不代表已收到指定頻率的 encoder 資料。
 
 操作結果中的 `rx_measurement` 只根據實際收到、且被分類為 `auto_return` 的 `0x35` frame 計算：
 
@@ -225,7 +226,7 @@ RX dispatcher、Encoder feedback、TX scheduler 與 owner 的 monotonic deadline
 
 ### Motor-control HTTP mutation 去重
 
-`GET /api/status` 的 `gimbal.control_owner_instance_id` 與 `gimbal.control_owner_time_unix_ms` 提供目前 API process epoch 和毫秒時鐘。`/api/motor/*`、`/api/motion/*`、`/api/experiment/*` 以及 `/api/power/motor` 的所有 POST 都必須帶一個 `Idempotency-Key`：
+`GET /api/status` 的 `gimbal.control_owner_instance_id` 與 `gimbal.control_owner_time_unix_ms` 提供目前 API process epoch 和毫秒時鐘。`/api/motor/*`、`/api/motion/*` 以及 `/api/power/motor` 的所有 POST 都必須帶一個 `Idempotency-Key`：
 
 ```text
 <control_owner_instance_id>.<base36_unix_milliseconds>.<unique_nonce>
@@ -305,7 +306,7 @@ Pi 端不是把瀏覽器的每一次滑桿事件直接當成永久速度命令�
 | `reason` | 原因，例如 `endpoint_confirmed_by_encoder`、`stop_requested`、`superseded_by_new_path`、`released_before_endpoint_was_confirmed`、`motor_power_off`；錯誤時與同一次的 `planned_position_fault` 列相同，單軸自行進入錯誤而沒有該列時為 `axis_faulted` |
 | `details.path_id`、`details.axes` | 路徑身分與它管轄的軸 |
 | `details.outcome` | `reached`、`stopped`、`faulted` 或 `power_off`；對應面板 `path.state` 的 `complete`、`cancelled`、`fault`、`power_off` |
-| `details.ended_by` | 要求結束者：`operator_panel`（任何 HTTP／RPC 客戶端）、`phase1_study`、`phase1_candidate`、`service_shutdown`、`api`（手動關閉馬達電源）；無人要求或不知道時為 `null` |
+| `details.ended_by` | 要求結束者：`operator_panel`（任何 HTTP／RPC 客戶端）、`service_shutdown`、`api`（手動關閉馬達電源）；無人要求或不知道時為 `null` |
 | `details.error` | 錯誤文字，沒有則為 `null` |
 | `details.final_encoder_position_deg` | 每軸相對參考點的最後 `0x31` 角度；只列出停止後確實讀到靜止位置的軸，未知的軸不出現，不寫 0 |
 | `details.elapsed_seconds` | 從受理路徑到判定結束的秒數 |

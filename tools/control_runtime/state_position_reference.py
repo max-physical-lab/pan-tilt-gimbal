@@ -17,8 +17,6 @@ from control_runtime.state_constants import (
 from control_runtime.state_helpers import _validate_axis
 from gimbalctl.can.errors import CanProtocolError, CanTimeout, GimbalCanError
 from gimbalctl.hardware.gpio import GpioError
-from gimbalctl.motion.feedback_cycle import MotionReadbackCycleStatus
-from gimbalctl.motion.feedback_cycle_capture import capture_motion_feedback_cycle
 from gimbalctl.motion.position_controller import POSITION_STOPPED_FEEDBACK_MAX_AGE_SECONDS
 
 
@@ -94,15 +92,6 @@ class ApiStatePositionReferenceMixin:
         if not self.motor_power.read().logical_on:
             return {"status": "blocked", "node_id": node_id, "reason": "motor_power_gpio17_is_off"}
         with self._motor_command_gate:
-            if self.stationary_capture_reserved():
-                return {
-                    "status": "blocked",
-                    "node_id": node_id,
-                    "reason": "stationary_encoder_capture_owns_can_polling",
-                }
-            with self._experiment_lock:
-                if self._experiment_session_id is not None:
-                    return {"status": "busy", "node_id": node_id, "reason": "experiment_owns_can"}
             if self.motion_runtime.has_active_motion() or self._active_speed_nodes():
                 return {"status": "busy", "node_id": node_id, "reason": "motion_or_speed_lease_active"}
             if not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
@@ -139,9 +128,6 @@ class ApiStatePositionReferenceMixin:
         with self._can_enabled_lock:
             return dict(self._can_enabled_cache)
 
-    def can_enabled(self, node_id: int) -> bool | None:
-        return self._get_can_enabled(node_id)
-
     def _get_can_enabled(self, node_id: int) -> bool | None:
         with self._can_enabled_lock:
             return self._can_enabled_cache.get(node_id)
@@ -158,14 +144,8 @@ class ApiStatePositionReferenceMixin:
                 motion_runtime=self.motion_runtime,
                 motor_command_gate=self._motor_command_gate,
                 position_setpoint_gate=self._position_setpoint_gate,
-                experiment_gate=self._experiment_lock,
                 power_is_on=lambda: self.motor_power.read().logical_on,
-                power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
                 can_enabled_snapshot=self.can_enabled_snapshot,
-                experiment_owner=lambda: (
-                    self._experiment_session_id,
-                    self._experiment_motion_mode,
-                ),
                 speed_lease_registry=self.speed_lease_registry,
                 record_event=self._record_event,
                 record_path_ends=self._record_path_ends,
@@ -198,25 +178,19 @@ class ApiStatePositionReferenceMixin:
         if not due or not self.io_lock.acquire(timeout=CAN_COMMAND_TIMEOUT):
             return
         try:
-            owner = self.current_can_owner()
-            owner_id = str(getattr(owner, "instance_id", self.runtime_identity["process_instance_id"]))
             with self.bus_session() as bus:
                 for node_id in due:
-                    coordinate, speed, cycle = capture_motion_feedback_cycle(
-                        self.motion_runtime,
-                        bus,
-                        node_id,
-                        owner_instance_id=owner_id,
-                        timeout_seconds=CAN_STATUS_TIMEOUT,
-                        encoder_timeout_retries=POSITION_ENCODER_TIMEOUT_RETRIES,
+                    coordinate = bus.read_encoder(
+                        node_id, timeout=CAN_STATUS_TIMEOUT, retry_timeouts=POSITION_ENCODER_TIMEOUT_RETRIES
                     )
+                    speed = bus.read_speed(node_id, timeout=CAN_STATUS_TIMEOUT)
                     with self._position_setpoint_gate:
                         self.motion_runtime.update_feedback(
                             node_id,
                             coordinate_counts=coordinate.axis,
                             speed_rpm=int(speed.rpm),
                             now=time.monotonic(),
-                            readback_cycle=cycle if cycle.status is MotionReadbackCycleStatus.COMPLETE else None,
+                            encoder_received_at=coordinate.raw_frame.received_at_monotonic,
                         )
         except (GimbalCanError, GpioError, OSError, TimeoutError, ValueError):
             return  # admission then reports the stale feedback itself
@@ -256,7 +230,6 @@ class ApiStatePositionReferenceMixin:
         *,
         t_ref_seconds: float,
         update_rate_hz: int,
-        experiment_session_id: str | None = None,
         encoder_poll_hz: int | None = None,
         start_by: float | None = None,
     ) -> dict[str, Any]:
@@ -264,7 +237,6 @@ class ApiStatePositionReferenceMixin:
             waypoints,
             t_ref_seconds=t_ref_seconds,
             update_rate_hz=update_rate_hz,
-            experiment_session_id=experiment_session_id,
             encoder_poll_hz=encoder_poll_hz,
             start_by=start_by,
         )
@@ -290,11 +262,11 @@ class ApiStatePositionReferenceMixin:
             waypoints, t_ref_seconds=t_ref_seconds, update_rate_hz=update_rate_hz, points=points
         )
 
-    def stop_planned_position(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
-        return self.position_control_service.stop_planned_position(node_id, source=source)
+    def stop_planned_position(self, node_id: int) -> dict[str, Any]:
+        return self.position_control_service.stop_planned_position(node_id)
 
-    def release_position_reference(self, node_id: int, *, source: str = "operator_panel") -> dict[str, Any]:
-        return self.position_control_service.release_position_reference(node_id, source=source)
+    def release_position_reference(self, node_id: int) -> dict[str, Any]:
+        return self.position_control_service.release_position_reference(node_id)
 
     def _update_encoder_velocity(
         self,
@@ -379,19 +351,6 @@ class ApiStatePositionReferenceMixin:
             self._record_event("encoder_auto_return_unsafe_period", source="encoder_auto_return_api", reason="allow_unsafe_period", details={"node_id": node_id, "period_ms": period_ms})
 
         with self._motor_command_gate:
-            if self.stationary_capture_reserved():
-                return HTTPStatus.CONFLICT, {
-                    "status": "blocked",
-                    "node_id": node_id,
-                    "reason": "stationary_encoder_capture_owns_can_polling",
-                }
-            with self._experiment_lock:
-                if self._experiment_session_id is not None:
-                    return HTTPStatus.CONFLICT, {
-                        "status": "blocked",
-                        "node_id": node_id,
-                        "reason": "a CAN experiment owns the control channel",
-                    }
             if self.motion_runtime.has_active_motion():
                 return HTTPStatus.CONFLICT, {
                     "status": "blocked",

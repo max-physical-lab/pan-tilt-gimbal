@@ -155,12 +155,9 @@ def _observer(tmp_path: Path, **overrides) -> observer.Observer:
         journal_path=tmp_path / "events.jsonl",
         runtime_dir=runtime,
         status_path=runtime / "status.json",
-        experiment_root=tmp_path / "state" / "experiments",
         bus_hz=400_000,
         **overrides,
     )
-    instance._handle_capture_request = lambda: None
-    instance._close_orphaned_capture_if_needed = lambda: None
     instance._observe_window = lambda *_args: None
     instance._write_status = lambda _details: None
     return instance
@@ -295,18 +292,12 @@ def test_settings_endpoint_validates_persists_and_requests_a_sensor_restart(cont
     assert instance.rate_settings.odr_hz == 1660  # rejected requests changed nothing
 
 
-def test_settings_endpoint_refuses_rates_the_bus_cannot_carry_and_active_captures(control_server) -> None:
+def test_settings_endpoint_refuses_rates_the_bus_cannot_carry(control_server) -> None:
     instance, base = control_server
     instance.bus_hz = 100_000
     status, document = _call(f"{base}/settings", {"odr_hz": 1660})
     assert status == 400 and "I2C bus" in document["message"]
     assert instance.rate_settings.odr_hz == 52
-    instance.bus_hz = 400_000
-    instance._capture_file = object()
-    try:
-        assert _call(f"{base}/settings", {"odr_hz": 416})[0] == 409
-    finally:
-        instance._capture_file = None
 
 
 def test_unchanged_settings_do_not_restart_the_sensor(control_server) -> None:

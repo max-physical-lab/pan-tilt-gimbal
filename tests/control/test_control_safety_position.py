@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import time
 from contextlib import contextmanager
 from http import HTTPStatus
 from types import SimpleNamespace
@@ -91,18 +90,3 @@ def test_speed_zero_is_arbitrated_to_planned_stop_and_nonzero_speed_is_blocked()
     assert speed_status == HTTPStatus.CONFLICT
     assert "planned-position mode" in blocked["message"]
     assert sent == []
-
-
-def test_experiment_zero_rpm_clears_motion_lease() -> None:
-    state = bare_state()
-    state._experiment_session_id = "session-1"
-
-    state._experiment_renew_lease("session-1", 5)
-    assert state.speed_lease_registry.snapshot(1).expires_at > time.monotonic()
-
-    state._experiment_renew_lease("session-1", 0)
-    assert state.speed_lease_registry.snapshot(1).speed_rpm == 0
-    assert state.speed_lease_registry.snapshot(1).expires_at == 0.0
-
-    state._experiment_renew_lease("session-1", None)
-    assert state.speed_lease_registry.snapshot(1).expires_at == 0.0

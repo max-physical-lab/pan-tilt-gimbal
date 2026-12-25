@@ -12,74 +12,6 @@ from control_runtime import state_constants, state_power
 from control_runtime.state_helpers import _next_due_position_speed_axis
 from gimbal_control_api import ApiState
 from gimbalctl.hardware.gpio import GpioState
-from waiting import join, wait_until
-
-
-def test_stationary_capture_reservation_serializes_against_gpio_power_mutation() -> None:
-    api = bare_api()
-    attempted = threading.Event()
-    results = []
-    worker = threading.Thread(target=lambda: (
-        attempted.set(),
-        results.append(api.set_motor_power(False, manual_confirmation=True)),
-    ))
-    with api._motor_command_gate:
-        worker.start()
-        wait_until(attempted.is_set)
-        api._stationary_encoder_capture_reserved = True
-    join(worker)
-
-    assert not worker.is_alive()
-    assert results[0]["status"] == "capture_owns_can"
-    assert api.motor_power.read().logical_on is True
-
-
-def test_manual_power_off_releases_command_gate_while_phase1_cleanup_runs() -> None:
-    api = bare_api()
-    power = {"on": True}
-    api.motor_power = SimpleNamespace(
-        read=lambda: SimpleNamespace(logical_on=power["on"])
-    )
-    api._motor_power_service = api._build_motor_power_service()
-    cleanup_acquired_gate = threading.Event()
-    calls = []
-
-    class StudyService:
-        def prepare_power_off(self, *, timeout_seconds):
-            calls.append(("prepare", timeout_seconds, api._power_off_in_progress))
-
-            def cleanup_needs_can_gate():
-                with api._motor_command_gate:
-                    cleanup_acquired_gate.set()
-
-            worker = threading.Thread(target=cleanup_needs_can_gate)
-            worker.start()
-            join(worker)
-            assert not worker.is_alive(), "power-off waited while holding CAN command gate"
-            return {"session_id": "phase1-rate-test", "session": {"worker_running": False}}
-
-        def confirm_power_cut(self, session_id, *, timeout_seconds, pre_cut_can_results=None):
-            calls.append(("confirm", session_id, power["on"], pre_cut_can_results))
-            return {"status": "resolved", "lease_retained": False}
-
-    api.phase1_study_service = StudyService()
-
-    def set_power_unlocked(enabled, *, manual_confirmation=False):
-        assert api._motor_command_gate._is_owned()
-        power["on"] = enabled
-        return {"status": "ok", "enabled": enabled}
-
-    api._motor_power_service._set_power_unlocked = set_power_unlocked
-    result = api.set_motor_power(False, manual_confirmation=True)
-
-    assert result["status"] == "ok"
-    assert result["phase1_study_power_cut_resolution"]["lease_retained"] is False
-    assert cleanup_acquired_gate.is_set()
-    assert calls == [
-        ("prepare", 35.0, True),
-        ("confirm", "phase1-rate-test", False, None),
-    ]
-    assert api._power_off_in_progress is False
 
 
 def test_manual_power_off_cuts_gpio_when_can_io_lock_is_stuck(monkeypatch) -> None:
@@ -136,7 +68,6 @@ def test_motor_subdivision_diagnostic_uses_api_bus_and_requires_relaxed_drive() 
     api = bare_api()
     api.io_lock = threading.Lock()
     api._active_speed_nodes = lambda: []
-    api._experiment_session_id = None
     api._control_priority = threading.Event()
     calls: list[str] = []
 
@@ -168,7 +99,6 @@ def test_position_reference_captures_motor_subdivision_for_f5_scaling() -> None:
     api = bare_api()
     api.io_lock = threading.Lock()
     api._control_priority = threading.Event()
-    api._experiment_session_id = None
 
     class FakeBus:
         def read_enable(self, node_id: int, *, timeout: float) -> bool:

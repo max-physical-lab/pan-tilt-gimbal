@@ -7,7 +7,7 @@ behind the injected ports so the transition policy can be tested independently.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -33,18 +33,6 @@ class LockPort(Protocol):
     def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> None: ...
 
 
-class Phase1PowerOffPort(Protocol):
-    def prepare_power_off(self, *, timeout_seconds: float) -> Mapping[str, Any] | None: ...
-
-    def confirm_power_cut(
-        self,
-        session_id: str,
-        *,
-        timeout_seconds: float,
-        pre_cut_can_results: list[dict[str, Any]] | None = None,
-    ) -> Mapping[str, Any]: ...
-
-
 @dataclass(frozen=True)
 class MotorPowerServicePorts:
     """Narrow resources and effects needed to sequence a power transition."""
@@ -52,10 +40,6 @@ class MotorPowerServicePorts:
     motor_power: MotorPowerLine
     motor_command_gate: LockPort
     io_lock: LockPort
-    capture_reserved: Callable[[], bool]
-    power_off_in_progress: Callable[[], bool]
-    set_power_off_in_progress: Callable[[bool], None]
-    phase1_study_service: Callable[[], Phase1PowerOffPort | None]
     prepare_runtime_power_off: Callable[[], None]
     speed_lease_registry: SpeedLeaseRegistry
     clear_motion_sample_window: Callable[[], None]
@@ -71,8 +55,6 @@ class MotorPowerServicePorts:
     automatic_motor_power_cut: bool
     axes: tuple[int, ...]
     power_cut_io_lock_timeout: float
-    phase1_prepare_timeout_seconds: float = 35.0
-    phase1_confirm_timeout_seconds: float = 5.0
 
 
 class MotorPowerService:
@@ -82,69 +64,8 @@ class MotorPowerService:
         self._ports = ports
 
     def set_power(self, enabled: bool, *, manual_confirmation: bool = False) -> dict[str, Any]:
-        ports = self._ports
-        with ports.motor_command_gate:
-            if ports.capture_reserved():
-                return {
-                    "status": "capture_owns_can",
-                    "enabled": ports.motor_power.read().logical_on,
-                    "reason": "finish or cancel the stationary Encoder capture before changing GPIO17",
-                }
-            if ports.power_off_in_progress():
-                return {
-                    "status": "power_off_in_progress",
-                    "enabled": ports.motor_power.read().logical_on,
-                    "reason": "motor power transition is being coordinated",
-                }
-            if enabled or not manual_confirmation:
-                return self._set_power_unlocked(
-                    enabled,
-                    manual_confirmation=manual_confirmation,
-                )
-            ports.set_power_off_in_progress(True)
-
-        study_service = ports.phase1_study_service()
-        preparation: Mapping[str, Any] | None = None
-        try:
-            # Phase 1 cleanup must acquire motor_command_gate to stop/disable the
-            # drives, so cancellation and join happen after releasing that gate.
-            if study_service is not None:
-                preparation = study_service.prepare_power_off(
-                    timeout_seconds=ports.phase1_prepare_timeout_seconds
-                )
-            try:
-                with ports.motor_command_gate:
-                    result = self._set_power_unlocked(
-                        False,
-                        manual_confirmation=manual_confirmation,
-                    )
-            except Exception:
-                if preparation is not None and study_service is not None:
-                    session_id = preparation.get("session_id")
-                    try:
-                        power_is_off = not ports.motor_power.read().logical_on
-                    except Exception:
-                        power_is_off = False
-                    if isinstance(session_id, str) and power_is_off:
-                        study_service.confirm_power_cut(
-                            session_id,
-                            timeout_seconds=ports.phase1_confirm_timeout_seconds,
-                        )
-                raise
-            if preparation is not None and study_service is not None:
-                session_id = preparation.get("session_id")
-                if isinstance(session_id, str) and not ports.motor_power.read().logical_on:
-                    result["phase1_study_power_cut_resolution"] = study_service.confirm_power_cut(
-                        session_id,
-                        timeout_seconds=ports.phase1_confirm_timeout_seconds,
-                        pre_cut_can_results=result.get("can_before_manual_power_cut"),
-                    )
-                if preparation.get("cancel_error") is not None:
-                    result["phase1_study_cancel_error"] = preparation["cancel_error"]
-            return result
-        finally:
-            with ports.motor_command_gate:
-                ports.set_power_off_in_progress(False)
+        with self._ports.motor_command_gate:
+            return self._set_power_unlocked(enabled, manual_confirmation=manual_confirmation)
 
     def _set_power_unlocked(self, enabled: bool, *, manual_confirmation: bool) -> dict[str, Any]:
         ports = self._ports

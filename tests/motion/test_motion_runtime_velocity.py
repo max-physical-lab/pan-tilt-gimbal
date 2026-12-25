@@ -201,7 +201,7 @@ def test_pan_30_dps_explicit_scale_selects_29_rpm_drive_field() -> None:
     assert result["f5_effective_speed_limit_degrees_per_second"] == 29.0
 
 
-def test_experiment_f5_scale_is_explicit_and_reference_release_restores_panel_default() -> None:
+def test_f5_scale_override_lasts_until_the_reference_is_released() -> None:
     runtime = PlannedMotionRuntime()
     runtime.capture_reference(
         1,

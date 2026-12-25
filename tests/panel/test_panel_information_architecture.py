@@ -16,20 +16,6 @@ def test_panel_loads_presentation_from_a_separate_stylesheet() -> None:
     assert "<style>" not in html
 
 
-def test_experiment_research_controls_are_not_exposed_in_the_panel() -> None:
-    html = _motor_page()
-
-    for removed_control in (
-        "雙軸連續姿態路徑",
-        "平滑運動研究",
-        "開始連續路徑",
-        "開始速度階梯研究",
-        "/api/experiment/motion-speed-ladder",
-        "研究分頁",
-    ):
-        assert removed_control not in html
-
-
 def test_rate_controls_latch_where_released_and_share_the_live_slider() -> None:
     interlocks = (MOTOR_PAGE.parent / "motor" / "interlocks.mjs").read_text(encoding="utf-8")
 

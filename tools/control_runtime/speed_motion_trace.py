@@ -3,7 +3,7 @@
 The service owns the bounded trace buffer, the per-axis sampling window and the
 background sampler thread. It never creates a CAN owner: every bus access goes
 through the injected ``bus_session`` and ``raw_encoder_observation`` ports, and
-sampling yields to control traffic, planned motion and research sessions.
+sampling yields to control traffic and planned motion.
 """
 
 from __future__ import annotations
@@ -48,7 +48,6 @@ class SpeedMotionTraceConfig:
 class SpeedMotionTracePorts:
     axes: Sequence[int]
     lease_snapshot: Callable[[int], LeaseState]
-    experiment_active: Callable[[], bool]
     motion_active: Callable[[], bool]
     control_priority_is_set: Callable[[], bool]
     io_lock: LockPort
@@ -105,9 +104,9 @@ class SpeedMotionTrace:
     def wake(self) -> None:
         self._wakeup.set()
 
-    def clear_sample_window(self, node_ids: Sequence[int] | None = None) -> None:
+    def clear_sample_window(self) -> None:
         with self._sample_lock:
-            for node_id in self._axes if node_ids is None else node_ids:
+            for node_id in self._axes:
                 self._sample_until[node_id] = 0.0
         self._wakeup.set()
 
@@ -322,7 +321,7 @@ class SpeedMotionTrace:
         interval = self._config.sample_interval_seconds
         while not self._stop.is_set():
             self._wakeup.clear()
-            if self._ports.experiment_active() or self._ports.motion_active():
+            if self._ports.motion_active():
                 self._wakeup.wait(interval)
                 continue
             started_at = time.monotonic()

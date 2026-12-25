@@ -13,7 +13,6 @@ import gimbal_control_api as control_api_module
 import pytest
 from control.motion_api_support import (
     LoopPacer,
-    TEST_CONTROL_OWNER_ID,
     _ContendedRLock,
     _capture_both_position_references,
     _paced_api,
@@ -343,22 +342,21 @@ def test_paced_loop_plans_ahead_on_an_exact_grid_and_records_wire_receipts(rate_
     assert axis["scheduled_tick_count"] >= needed // 2
 
 
-def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left(monkeypatch) -> None:
+def test_paced_loop_holds_endpoint_readback_until_the_last_frame_left() -> None:
     pacer = LoopPacer()
     pacer.hold = True
     api = _paced_api(pacer)
     holds: list[object] = []
     captures: list[int] = []
     api._write_position_setpoint = lambda _bus, setpoint: holds.append(setpoint) or True
-    api.runtime_identity = {"process_instance_id": TEST_CONTROL_OWNER_ID}
 
-    def capture(_runtime, _bus, node_id, **_kwargs):
+    def read_encoder(_node_id, **_kwargs):
         with pacer.lock:
             captures.append(len(pacer.pending))
         api._motion_control_stop.set()
         raise state_motion_loop.CanTimeout("stop the test loop")
 
-    monkeypatch.setattr(state_motion_loop, "capture_motion_feedback_cycle", capture)
+    api.bus_session = lambda: nullcontext(SimpleNamespace(read_encoder=read_encoder))
     api.motion_runtime.set_waypoints([{1: 0.5, 2: 0.5}], requested_duration_seconds=0.2)
     loop = threading.Thread(target=api._motion_control_loop, daemon=True)
     loop.start()

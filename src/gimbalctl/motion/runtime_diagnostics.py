@@ -305,12 +305,6 @@ class PlannedMotionDiagnosticsMixin:
         with self._lock:
             return self._axes[node_id].reference_coordinate_counts is not None
 
-    def reference_generation(self, node_id: int) -> int:
-        """Return the monotonic captured-reference epoch for one axis."""
-        self._axis(node_id)
-        with self._lock:
-            return self._axes[node_id].reference_generation
-
     def state_for_axis(self, node_id: int) -> str:
         self._axis(node_id)
         with self._lock:

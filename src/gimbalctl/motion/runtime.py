@@ -9,7 +9,6 @@ so selecting position mode does not move or home an axis.
 from __future__ import annotations
 
 import threading
-from collections import deque
 
 from gimbalctl.motion.axis_position_state import (
     MAX_ENDPOINT_CORRECTION_ATTEMPTS as MAX_ENDPOINT_CORRECTION_ATTEMPTS,
@@ -18,7 +17,6 @@ from gimbalctl.motion.axis_position_state import (
     AxisPositionState,
 )
 from gimbalctl.motion.axis_profiles import (
-    EXPERIMENT_F5_SPEED_COMMAND_SCALE as EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     MAX_CONFIGURABLE_POSITION_SPEED_DPS as MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     PAN_F5_SPEED_COMMAND_SCALE as PAN_F5_SPEED_COMMAND_SCALE,
     TILT_F5_SPEED_COMMAND_SCALE as TILT_F5_SPEED_COMMAND_SCALE,
@@ -45,7 +43,6 @@ from gimbalctl.motion.position_controller import (
 from gimbalctl.motion.runtime_configuration import PlannedMotionConfigurationMixin
 from gimbalctl.motion.runtime_diagnostics import PlannedMotionDiagnosticsMixin
 from gimbalctl.motion.runtime_execution import PlannedMotionMotionExecutionMixin
-from gimbalctl.motion.runtime_feedback_cycles import PlannedMotionFeedbackCycleMixin
 from gimbalctl.motion.runtime_model import MOTION_AXIS_PROFILES, POSITION_UPDATE_RATE_HZ, _MotionEncoderTelemetryCursor
 from gimbalctl.motion.runtime_references import PlannedMotionReferenceManagementMixin
 from gimbalctl.motion.runtime_telemetry import PlannedMotionTelemetryMixin
@@ -55,21 +52,13 @@ class PlannedMotionRuntime(
     PlannedMotionConfigurationMixin,
     PlannedMotionReferenceManagementMixin,
     PlannedMotionMotionExecutionMixin,
-    PlannedMotionFeedbackCycleMixin,
     PlannedMotionTelemetryMixin,
     PlannedMotionDiagnosticsMixin,
 ):
     """Thread-safe planner state; the API's one CAN owner performs each write."""
 
-    def __init__(
-        self,
-        *,
-        update_rate_hz: int = POSITION_UPDATE_RATE_HZ,
-        feedback_cycle_capacity: int = 8192,
-    ) -> None:
+    def __init__(self, *, update_rate_hz: int = POSITION_UPDATE_RATE_HZ) -> None:
         self._validate_update_rate(update_rate_hz)
-        if isinstance(feedback_cycle_capacity, bool) or not isinstance(feedback_cycle_capacity, int) or feedback_cycle_capacity < 1:
-            raise ValueError("feedback_cycle_capacity must be a positive integer")
         self._lock = threading.RLock()
         self._update_rate_hz = update_rate_hz
         self._axes = {
@@ -80,11 +69,6 @@ class PlannedMotionRuntime(
         self._f5_followers = {node_id: F5FeedforwardFollower() for node_id in self._axes}
         self._encoder_telemetry_cursors = {
             node_id: _MotionEncoderTelemetryCursor() for node_id in self._axes
-        }
-        self._feedback_cycle_capacity = feedback_cycle_capacity
-        self._feedback_cycle_sequence = {node_id: 0 for node_id in self._axes}
-        self._feedback_cycles = {
-            node_id: deque(maxlen=feedback_cycle_capacity) for node_id in self._axes
         }
 
     @staticmethod

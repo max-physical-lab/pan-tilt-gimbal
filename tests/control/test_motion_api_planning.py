@@ -17,7 +17,30 @@ from control.motion_api_support import (
     _serve_api,
     bare_api,
 )
+from control_runtime.state_helpers import _parse_motion_waypoints
 from waiting import LONGER_THAN_A_STOP, join
+
+
+def test_motion_waypoint_payload_requires_finite_pan_and_tilt_pairs() -> None:
+    assert _parse_motion_waypoints(
+        [{"pan_degrees": -10, "tilt_degrees": 45}, {"pan_degrees": 0.5, "tilt_degrees": -1.25}]
+    ) == [{1: -10.0, 2: 45.0}, {1: 0.5, 2: -1.25}]
+
+    for invalid in (
+        None,
+        [],
+        [True],
+        [{"pan_degrees": True, "tilt_degrees": 1}],
+        [{"pan_degrees": 1, "tilt_degrees": float("nan")}],
+        [{"pan_degrees": 10**10000, "tilt_degrees": 1}],
+        [{"pan_degrees": 1, "tilt_degrees": 2, "speed": 20}],
+    ):
+        with pytest.raises(ValueError):
+            _parse_motion_waypoints(invalid)
+    with pytest.raises(ValueError, match="1 to 64"):
+        _parse_motion_waypoints(
+            [{"pan_degrees": index, "tilt_degrees": index} for index in range(65)]
+        )
 
 
 def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
@@ -37,14 +60,6 @@ def test_api_starts_path_under_one_owner_and_clears_both_speed_leases() -> None:
     assert [api.speed_lease_registry.snapshot(axis).generation for axis in (1, 2)] == [1, 1]
     assert all(api.speed_lease_registry.snapshot(axis).expires_at == 0 for axis in (1, 2))
     assert api.motion_runtime.has_active_motion()
-
-
-def test_api_refuses_new_waypoint_path_while_another_experiment_owns_can() -> None:
-    api = bare_api()
-    api._experiment_session_id = "active-session"
-    result = api.set_planned_waypoints([{1: 10.0, 2: 20.0}])
-    assert result == {"status": "blocked", "reason": "a CAN experiment owns the control channel"}
-    assert not api.motion_runtime.has_active_motion()
 
 
 def test_api_selects_update_rate_without_changing_f6_speed_path() -> None:
@@ -299,17 +314,9 @@ def test_operator_path_cancel_rejects_additional_fields_without_cancelling() -> 
         ({"t_ref_seconds": 1, "update_rate_hz": 501}, "update_rate_hz"),
         ({"t_ref_seconds": 1, "update_rate_hz": True}, "update_rate_hz"),
         ({"t_ref_seconds": 1, "encoder_poll_hz": 150}, "encoder_poll_hz"),
-        (
-            {
-                "t_ref_seconds": 1,
-                "update_rate_hz": 500,
-                "requested_duration_seconds": 1,
-            },
-            "research-only",
-        ),
     ],
 )
-def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration(
+def test_operator_path_endpoint_rejects_invalid_scale_and_rate(
     overrides: dict[str, object],
     message: str,
 ) -> None:
@@ -335,38 +342,6 @@ def test_operator_path_endpoint_rejects_invalid_scale_rate_and_research_duration
         assert error.value.code == 400
         assert message in json.loads(error.value.read())["message"]
         assert not api.motion_runtime.has_active_motion()
-    finally:
-        server.shutdown()
-        join(thread)
-        server.server_close()
-
-
-def test_operator_path_is_blocked_during_experiment_without_moving_axes() -> None:
-    api = bare_api()
-    _capture_both_position_references(api)
-    api._experiment_session_id = "research-session"
-    server, thread, base_url = _serve_api(api)
-    try:
-        request = Request(
-            f"{base_url}/api/motion/position/path",
-            data=json.dumps(
-                {
-                    "action": "start",
-                    "wait_seconds": 2,
-                    "waypoints": [{"pan_degrees": 5, "tilt_degrees": 5}],
-                    "t_ref_seconds": 1,
-                    "update_rate_hz": 500,
-                }
-            ).encode(),
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(request, timeout=LONGER_THAN_A_STOP)
-        assert error.value.code == 409
-        assert "experiment owns" in json.loads(error.value.read())["message"]
-        assert not api.motion_runtime.has_active_motion()
-        assert api.speed_claims == []
     finally:
         server.shutdown()
         join(thread)

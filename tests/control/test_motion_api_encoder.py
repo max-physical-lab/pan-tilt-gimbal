@@ -1,4 +1,4 @@
-"""Tests for encoder auto-return API, capture lifecycle, and motor power reconciliation."""
+"""Tests for encoder auto-return API and motor power reconciliation."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from gimbalctl.hardware.gpio import GpioState
 from waiting import LONGER_THAN_A_STOP, join
 
 
-def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
+def test_encoder_auto_return_api_reports_measured_rx() -> None:
     api, calls = _fake_auto_return_api()
     server, thread, base_url = _serve_api(api)
     try:
@@ -38,18 +38,6 @@ def test_encoder_auto_return_api_reports_measured_rx_and_interlocks() -> None:
         assert configured["rx_measurement"]["state"] == "waiting_for_first_auto_return_sample"
         assert configured["rx_measurement"]["measured_rate_hz"] is None
 
-        api._experiment_session_id = "active-session"
-        blocked_request = Request(
-            f"{base_url}/api/motor/encoder-auto-return",
-            data=b'{"node_id":1,"period_ms":0}',
-            headers=_mutation_headers(),
-            method="POST",
-        )
-        with pytest.raises(HTTPError) as error:
-            urlopen(blocked_request, timeout=LONGER_THAN_A_STOP)
-        assert error.value.code == HTTPStatus.CONFLICT
-        assert json.loads(error.value.read())["reason"] == "a CAN experiment owns the control channel"
-        assert calls == [(1, 20)]
     finally:
         server.shutdown()
         server.server_close()

@@ -6,7 +6,6 @@ import math
 import pytest
 
 from gimbalctl.motion.axis_profiles import (
-    EXPERIMENT_F5_SPEED_COMMAND_SCALE,
     F5_SPEED_PARAMETER_BASE_SUBDIVISION,
     MAX_CONFIGURABLE_POSITION_SPEED_DPS,
     PAN_F5_SPEED_COMMAND_SCALE,
@@ -41,7 +40,6 @@ def test_default_profiles_are_immutable_and_preserve_axis_configuration() -> Non
     assert profiles[2].f5_speed_command_scale == TILT_F5_SPEED_COMMAND_SCALE == 0.97
     assert profiles[2].position_speed_limit_rpm == 9
     assert F5_SPEED_PARAMETER_BASE_SUBDIVISION == 16
-    assert EXPERIMENT_F5_SPEED_COMMAND_SCALE == 1.0
 
     with pytest.raises(TypeError):
         profiles[3] = profiles[1]  # type: ignore[index]

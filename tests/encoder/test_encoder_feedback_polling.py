@@ -106,31 +106,6 @@ def test_poll_attempt_reports_write_failure_and_legacy_api_still_raises(monkeypa
         feedback.close(auto_return_disable_required=False)
 
 
-def test_atomic_cursor_windows_report_ring_sequence_loss_without_claiming_device_sequences() -> None:
-    feedback = EncoderFeedback(FakeCanBus(), ring_capacity=2)
-    for sequence in range(1, 5):
-        feedback._on_encoder_frame(_encoder_reply(1, sequence * 10), float(sequence))
-
-    windows = feedback.samples_since_sequences({1: 0, 2: 0})
-    pan, tilt = windows
-    assert (pan.axis, pan.node_id) == (1, 1)
-    assert pan.after_sequence == 0
-    assert pan.oldest_sequence == 3
-    assert pan.latest_sequence == 4
-    assert pan.ring_overwrites == 2
-    assert pan.missing_sequences == 2
-    assert [sample.sequence for sample in pan.samples] == [3, 4]
-    assert tilt.latest_sequence == 0
-    assert tilt.missing_sequences == 0
-    assert tilt.samples == ()
-
-    caught_up = feedback.samples_since_sequences({1: 2, 2: 0})[0]
-    assert caught_up.missing_sequences == 0
-    assert [sample.sequence for sample in caught_up.samples] == [3, 4]
-    with pytest.raises(ValueError, match="ahead"):
-        feedback.samples_since_sequences({1: 5, 2: 0})
-
-
 def test_reserved_poll_expiring_before_send_is_removed_without_timeout_quarantine() -> None:
     bus = FakeCanBus()
     clock_values = iter((10.0, 10.05, 10.2, 10.2))

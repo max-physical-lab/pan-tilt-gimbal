@@ -128,10 +128,6 @@ class ApiStatePowerMixin:
                 motor_power=self.motor_power,
                 motor_command_gate=self._motor_command_gate,
                 io_lock=self.io_lock,
-                capture_reserved=self.encoder_capture_coordinator.is_reserved,
-                power_off_in_progress=lambda: getattr(self, "_power_off_in_progress", False),
-                set_power_off_in_progress=lambda value: setattr(self, "_power_off_in_progress", value),
-                phase1_study_service=lambda: getattr(self, "phase1_study_service", None),
                 prepare_runtime_power_off=self._prepare_runtime_for_power_off,
                 speed_lease_registry=self.speed_lease_registry,
                 clear_motion_sample_window=self._clear_motion_sample_window,
@@ -149,10 +145,6 @@ class ApiStatePowerMixin:
         )
 
     def _prepare_runtime_for_power_off(self) -> None:
-        for runtime_name in ("experiment_runtime",):
-            runtime = getattr(self, runtime_name, None)
-            if runtime is not None:
-                runtime.cancel()
         motion_runtime = getattr(self, "motion_runtime", None)
         if motion_runtime is not None:
             with self._position_setpoint_gate:

@@ -16,9 +16,9 @@ import time
 from collections.abc import Callable, Iterable
 
 from control_runtime.state_constants import (
+    CAN_WRITE_TIMEOUT,
     ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
     ENCODER_POLL_MIN_HZ,
-    EXPERIMENT_CAN_WRITE_TIMEOUT,
 )
 from gimbalctl.can.codec import encode_slcan, mks_command
 from gimbalctl.can.errors import GimbalCanError
@@ -103,9 +103,9 @@ def poll_on_timer(
             owner.request_encoder_poll_if_due(
                 node_id,
                 interval_seconds=ENCODER_FEEDBACK_POLL_INTERVAL_SECONDS,
-                write_timeout=min(EXPERIMENT_CAN_WRITE_TIMEOUT, write_budget),
+                write_timeout=min(CAN_WRITE_TIMEOUT, write_budget),
                 deadline_monotonic=min(
-                    batch_deadline, time.monotonic() + min(EXPERIMENT_CAN_WRITE_TIMEOUT, write_budget)
+                    batch_deadline, time.monotonic() + min(CAN_WRITE_TIMEOUT, write_budget)
                 ),
             )
         except (GimbalCanError, OSError, TimeoutError, ValueError):

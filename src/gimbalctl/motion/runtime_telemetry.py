@@ -7,7 +7,6 @@ import time
 from typing import Any
 
 from gimbalctl.encoder.feedback_models import EncoderSample
-from gimbalctl.motion.feedback_cycle import MotionFeedbackCycle, MotionReadbackCycleStatus
 from gimbalctl.motion.position_feedback import (
     F6_RPM_TO_COORDINATE_DIRECTION as F6_RPM_TO_COORDINATE_DIRECTION,
     MotionEncoderInput,
@@ -28,9 +27,12 @@ class PlannedMotionTelemetryMixin:
         coordinate_counts: int,
         speed_rpm: int,
         now: float | None = None,
-        readback_cycle: MotionFeedbackCycle | None = None,
+        encoder_received_at: float | None = None,
     ) -> dict[str, Any]:
-        """Confirm a commanded endpoint against encoder and speed readback."""
+        """Confirm a commanded endpoint against encoder and speed readback.
+
+        ``encoder_received_at`` is when the encoder reply arrived, for the trace row; the speed reply came after it.
+        """
 
         self._axis(node_id)
         if isinstance(coordinate_counts, bool) or not isinstance(coordinate_counts, int):
@@ -40,28 +42,6 @@ class PlannedMotionTelemetryMixin:
         now = time.monotonic() if now is None else now
         if not math.isfinite(now):
             raise ValueError("motion time must be finite monotonic time")
-        cycle_fields: dict[str, Any] = {}
-        if readback_cycle is not None:
-            if not isinstance(readback_cycle, MotionFeedbackCycle):
-                raise TypeError("readback_cycle must be MotionFeedbackCycle or None")
-            if (
-                readback_cycle.node_id != node_id
-                or readback_cycle.status is not MotionReadbackCycleStatus.COMPLETE
-                or readback_cycle.coordinate_counts != coordinate_counts
-                or readback_cycle.speed_rpm != speed_rpm
-            ):
-                raise ValueError("settle feedback must match one complete cycle for the same axis")
-            self.record_feedback_cycle(readback_cycle)
-            cycle_fields = {
-                "read_cycle_id": readback_cycle.read_cycle_id,
-                "owner_instance_id": readback_cycle.owner_instance_id,
-                "encoder_request_started_monotonic_ns": readback_cycle.encoder_request_started_monotonic_ns,
-                "encoder_received_monotonic_ns": readback_cycle.encoder_received_monotonic_ns,
-                "speed_request_started_monotonic_ns": readback_cycle.speed_request_started_monotonic_ns,
-                "speed_received_monotonic_ns": readback_cycle.speed_received_monotonic_ns,
-                "sample_age_seconds": readback_cycle.encoder_sample_age_seconds,
-                "is_fresh": readback_cycle.as_dict()["is_fresh"],
-            }
         with self._lock:
             state = self._axes[node_id]
             if state.state not in {"settling", "settled"} or state.last_reference is None:
@@ -101,22 +81,11 @@ class PlannedMotionTelemetryMixin:
             )
             error_degrees = feedback.tracking_error_degrees
             speed_dps = feedback.speed_degrees_per_second
-            self._record_speed_readback_locked(
-                state,
-                speed_rpm,
-                speed_dps,
-                now,
-                **({"sample_kind": "speed_feedback", **cycle_fields} if readback_cycle is not None else {}),
-            )
+            self._record_speed_readback_locked(state, speed_rpm, speed_dps, now)
             feedback_sample = state.encoder_trace.append({
                 "sample_kind": "settle_feedback",
                 "status": "ok",
-                "monotonic": round(
-                    now
-                    if readback_cycle is None
-                    else readback_cycle.encoder_received_monotonic_ns / 1_000_000_000,
-                    6,
-                ),
+                "monotonic": round(now if encoder_received_at is None else encoder_received_at, 6),
                 "coordinate_counts": coordinate_counts,
                 "relative_position_degrees": round(feedback.relative_position_degrees, 6),
                 "speed_rpm": speed_rpm,
@@ -124,7 +93,6 @@ class PlannedMotionTelemetryMixin:
                 "target_degrees": round(state.last_reference.position_deg, 6),
                 "tracking_error_degrees": round(error_degrees, 6),
                 "endpoint_correction_count": state.endpoint_correction_count,
-                **cycle_fields,
             })
             state.update_settle_feedback(
                 feedback,
@@ -498,7 +466,6 @@ class PlannedMotionTelemetryMixin:
         now: float,
         *,
         request_started_at: float | None = None,
-        **cycle_fields: Any,
     ) -> None:
         state.speed_trace.append(
             {
@@ -512,7 +479,6 @@ class PlannedMotionTelemetryMixin:
                     else round(now - request_started_at, 6)
                 ),
                 "velocity_degrees_per_second": speed_dps,
-                **cycle_fields,
             },
             observed_velocity_dps=speed_dps,
         )

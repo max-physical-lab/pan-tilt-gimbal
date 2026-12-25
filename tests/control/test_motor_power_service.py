@@ -25,49 +25,21 @@ class FakePowerLine:
         return self.read()
 
 
-class FakeStudyService:
-    def __init__(self, events: list[tuple[Any, ...]], gate: threading.RLock, power: FakePowerLine) -> None:
-        self.events = events
-        self.gate = gate
-        self.power = power
-
-    def prepare_power_off(self, *, timeout_seconds: float) -> dict[str, Any]:
-        assert not self.gate._is_owned()
-        self.events.append(("prepare", timeout_seconds))
-        return {"session_id": "phase1-1", "cancel_error": "cancel warning"}
-
-    def confirm_power_cut(
-        self,
-        session_id: str,
-        *,
-        timeout_seconds: float,
-        pre_cut_can_results: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
-        assert not self.power.enabled
-        self.events.append(("confirm", session_id, timeout_seconds, pre_cut_can_results))
-        return {"resolved": True}
-
-
 def make_service(
     *,
     gpio: FakePowerLine | None = None,
-    capture_reserved: bool = False,
-    power_off_in_progress: bool = False,
     can_cleanup: tuple[list[dict[str, Any]], dict[str, Any] | None] | None = None,
     power_on_reconcile_error: Exception | None = None,
-    with_study: bool = False,
 ) -> tuple[MotorPowerService, dict[str, Any]]:
     power = gpio or FakePowerLine()
     command_gate = threading.RLock()
     io_lock = threading.Lock()
     events: list[tuple[Any, ...]] = []
-    state = {"capture_reserved": capture_reserved, "power_off_in_progress": power_off_in_progress}
     observations: list[GpioState] = []
     event_records: list[tuple[Any, ...]] = []
     lease_registry = SpeedLeaseRegistry((1, 2), lease_seconds=1.5)
     sample_window_clears: list[str] = []
     can_calls: list[str] = []
-    study = FakeStudyService(events, command_gate, power) if with_study else None
 
     @contextmanager
     def bus_session():
@@ -80,10 +52,6 @@ def make_service(
         motor_power=power,
         motor_command_gate=command_gate,
         io_lock=io_lock,
-        capture_reserved=lambda: state["capture_reserved"],
-        power_off_in_progress=lambda: state["power_off_in_progress"],
-        set_power_off_in_progress=lambda value: state.__setitem__("power_off_in_progress", value),
-        phase1_study_service=lambda: study,
         prepare_runtime_power_off=lambda: events.append(("quiesce",)),
         speed_lease_registry=lease_registry,
         clear_motion_sample_window=lambda: sample_window_clears.append("clear"),
@@ -104,14 +72,10 @@ def make_service(
         automatic_motor_power_cut=False,
         axes=(1, 2),
         power_cut_io_lock_timeout=0.01,
-        phase1_prepare_timeout_seconds=35.0,
-        phase1_confirm_timeout_seconds=5.0,
     )
     return MotorPowerService(ports), {
         "power": power,
-        "gate": command_gate,
         "events": events,
-        "state": state,
         "observations": observations,
         "event_records": event_records,
         "speed_lease_registry": lease_registry,
@@ -131,21 +95,8 @@ def test_unconfirmed_power_cut_is_rejected_without_gpio_change() -> None:
     assert context["event_records"][0][0] == "motor_power_off_rejected"
 
 
-def test_capture_reservation_and_existing_power_off_both_block_transition() -> None:
-    service, context = make_service(capture_reserved=True)
-    reserved = service.set_power(True)
-    assert reserved["status"] == "capture_owns_can"
-    assert context["power"].enabled is True
-
-    context["state"]["capture_reserved"] = False
-    context["state"]["power_off_in_progress"] = True
-    in_progress = service.set_power(False, manual_confirmation=True)
-    assert in_progress["status"] == "power_off_in_progress"
-    assert context["power"].enabled is True
-
-
-def test_manual_power_off_preserves_phase1_handshake_and_gate_order() -> None:
-    service, context = make_service(with_study=True)
+def test_manual_power_off_quiesces_motion_and_supersedes_both_speed_leases() -> None:
+    service, context = make_service()
     registry = context["speed_lease_registry"]
     generations = {}
     for axis in (1, 2):
@@ -155,18 +106,11 @@ def test_manual_power_off_preserves_phase1_handshake_and_gate_order() -> None:
     result = service.set_power(False, manual_confirmation=True)
 
     assert result["status"] == "ok"
-    assert result["phase1_study_power_cut_resolution"] == {"resolved": True}
-    assert result["phase1_study_cancel_error"] == "cancel warning"
     assert context["power"].enabled is False
-    assert context["state"]["power_off_in_progress"] is False
     assert all(registry.snapshot(axis).generation == generations[axis] + 1 for axis in (1, 2))
     assert all(registry.snapshot(axis).expires_at == 0 for axis in (1, 2))
     assert context["sample_window_clears"] == ["clear"]
-    assert context["events"] == [
-        ("prepare", 35.0),
-        ("quiesce",),
-        ("confirm", "phase1-1", 5.0, [{"node_id": 1}]),
-    ]
+    assert context["events"] == [("quiesce",)]
 
 
 def test_power_off_continues_to_gpio_when_can_io_lock_is_unavailable() -> None:
@@ -220,4 +164,3 @@ def test_gpio_change_error_is_recorded_and_reraised() -> None:
 
     assert context["event_records"][-1][0] == "motor_power_change_failed"
     assert context["event_records"][-1][1]["power_transition"] is True
-    assert context["state"]["power_off_in_progress"] is False

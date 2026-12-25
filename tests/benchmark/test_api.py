@@ -6,7 +6,6 @@ import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from types import SimpleNamespace
 
 import pytest
 
@@ -267,7 +266,6 @@ def installed(request):
     api.runtime_identity = IDENTITY
     api._mutation_idempotency = MutationIdempotencyGate(OWNER)
     api._status_lock, api._status_payload, api._status_updated_at = threading.Lock(), {}, 0.0
-    api.experiment_runtime = SimpleNamespace(snapshot=dict)
     for part in ("system_health_snapshot", "observability_snapshot"):
         setattr(api, part, dict)
     api._can_transport_payload = lambda: {"f5_pacer": {"frames_sent": round(time.monotonic() * 1000)}}  # 1000 frames a second

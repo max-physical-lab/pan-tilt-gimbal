@@ -37,7 +37,6 @@ FIFO_MAX_SETS_PER_READ = 80  # bounds how long one backlog read can hold the sha
 RAW_CAPTURE_MAX_SECONDS = 60
 API_POLL_SECONDS = 0.8
 API_TIMEOUT_SECONDS = 1.5
-CAPTURE_OWNER_MAX_AGE_SECONDS = 3.0
 BASELINE_WINDOW_SECONDS = 5.0
 BASELINE_MIN_SAMPLES = 150
 GRAVITY_EDGE_SAMPLES = 40  # the 52 Hz default; the observer scales it with the stream rate

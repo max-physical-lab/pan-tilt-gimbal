@@ -258,7 +258,7 @@ def test_second_cancel_stops_endpoint_correction_restarted_after_first_cancel() 
     assert runtime.is_current(stop_setpoints[0])
 
 
-def test_coordinated_waypoint_runtime_uses_requested_duration_for_phase1_research() -> None:
+def test_coordinated_waypoint_runtime_uses_requested_duration() -> None:
     runtime = PlannedMotionRuntime(update_rate_hz=200)
     for node_id in (1, 2):
         runtime.capture_reference(

@@ -7,12 +7,8 @@ import pytest
 from gimbalctl.motion.coordinated_planner import CoordinatedWaypointPlanner
 from gimbalctl.motion.value_types import AxisLimits
 from gimbalctl.motion.pointing_geometry import (
-    PanTiltPointing,
-    great_circle_distance_radians,
     normalized_pan_tilt_curve_length_radians,
     path_duration_from_reference,
-    pan_tilt_coordinate_path_length_radians,
-    pointing_path_length_radians,
 )
 
 
@@ -53,142 +49,6 @@ def _path_length_from_planner(planner: CoordinatedWaypointPlanner) -> float:
     )
 
 
-def test_great_circle_distance_uses_pan_azimuth_and_tilt_elevation() -> None:
-    equator = PanTiltPointing(pan_degrees=0, tilt_degrees=0)
-    quarter_turn_pan = PanTiltPointing(pan_degrees=90, tilt_degrees=0)
-    quarter_turn_tilt = PanTiltPointing(pan_degrees=0, tilt_degrees=90)
-    same_elevation_diagonal = PanTiltPointing(pan_degrees=90, tilt_degrees=45)
-
-    assert great_circle_distance_radians(equator, quarter_turn_pan) == pytest.approx(math.pi / 2)
-    assert great_circle_distance_radians(equator, quarter_turn_tilt) == pytest.approx(math.pi / 2)
-    assert great_circle_distance_radians(
-        PanTiltPointing(pan_degrees=0, tilt_degrees=45), same_elevation_diagonal
-    ) == pytest.approx(math.pi / 3)
-
-
-def test_pan_wrap_poles_and_equivalent_elevation_representations() -> None:
-    assert great_circle_distance_radians(
-        PanTiltPointing(pan_degrees=179, tilt_degrees=0),
-        PanTiltPointing(pan_degrees=-179, tilt_degrees=0),
-    ) == pytest.approx(math.radians(2))
-    assert great_circle_distance_radians(
-        PanTiltPointing(pan_degrees=0, tilt_degrees=90),
-        PanTiltPointing(pan_degrees=173, tilt_degrees=90),
-    ) == 0.0
-    assert great_circle_distance_radians(
-        PanTiltPointing(pan_degrees=20, tilt_degrees=100),
-        PanTiltPointing(pan_degrees=200, tilt_degrees=80),
-    ) == 0.0
-    assert great_circle_distance_radians(
-        PanTiltPointing(pan_degrees=0, tilt_degrees=0),
-        PanTiltPointing(pan_degrees=360, tilt_degrees=0),
-    ) == 0.0
-
-
-def test_great_circle_distance_is_symmetric_and_bounded_by_half_circle() -> None:
-    first = PanTiltPointing(pan_degrees=12.5, tilt_degrees=-33)
-    second = PanTiltPointing(pan_degrees=151, tilt_degrees=44)
-    distance = great_circle_distance_radians(first, second)
-
-    assert distance == pytest.approx(great_circle_distance_radians(second, first))
-    assert 0.0 <= distance <= math.pi
-    assert great_circle_distance_radians(first, first) == 0.0
-
-
-def test_path_length_sums_segment_distances_and_single_point_is_zero() -> None:
-    points = (
-        PanTiltPointing(pan_degrees=0, tilt_degrees=0),
-        PanTiltPointing(pan_degrees=90, tilt_degrees=0),
-        PanTiltPointing(pan_degrees=90, tilt_degrees=90),
-    )
-
-    assert pointing_path_length_radians(points) == pytest.approx(math.pi)
-    assert pointing_path_length_radians((points[0],)) == 0.0
-
-
-def test_coordinate_path_length_measures_linear_pan_or_tilt_motion() -> None:
-    assert pan_tilt_coordinate_path_length_radians(
-        (PanTiltPointing(0, 0), PanTiltPointing(90, 0))
-    ) == pytest.approx(math.pi / 2)
-    assert pan_tilt_coordinate_path_length_radians(
-        (PanTiltPointing(0, 0), PanTiltPointing(0, 90))
-    ) == pytest.approx(math.pi / 2)
-
-
-def test_mixed_coordinate_motion_is_not_the_endpoint_great_circle() -> None:
-    start = PanTiltPointing(0, 0)
-    end = PanTiltPointing(90, 90)
-
-    coordinate_length = pan_tilt_coordinate_path_length_radians((start, end))
-    endpoint_distance = great_circle_distance_radians(start, end)
-
-    assert endpoint_distance == pytest.approx(math.pi / 2)
-    assert coordinate_length > endpoint_distance
-    assert coordinate_length < math.sqrt(2) * math.pi / 2
-
-
-@pytest.mark.parametrize(
-    ("start", "end", "expected"),
-    [
-        (PanTiltPointing(0, 0), PanTiltPointing(360, 0), 2 * math.pi),
-        (PanTiltPointing(0, 0), PanTiltPointing(720, 0), 4 * math.pi),
-        (PanTiltPointing(0, 0), PanTiltPointing(0, 360), 2 * math.pi),
-        (PanTiltPointing(0, 0), PanTiltPointing(0, 720), 4 * math.pi),
-        (PanTiltPointing(360, 0), PanTiltPointing(0, 0), 2 * math.pi),
-        (PanTiltPointing(720, 0), PanTiltPointing(0, 0), 4 * math.pi),
-        (PanTiltPointing(0, 0), PanTiltPointing(0, -90), math.pi / 2),
-    ],
-    ids=[
-        "pan-one-turn",
-        "pan-two-turns",
-        "tilt-one-turn",
-        "tilt-two-turns",
-        "negative-pan",
-        "negative-two-turns",
-        "negative-tilt",
-    ],
-)
-def test_coordinate_path_preserves_unwrapped_axis_travel(
-    start: PanTiltPointing,
-    end: PanTiltPointing,
-    expected: float,
-) -> None:
-    assert pan_tilt_coordinate_path_length_radians((start, end)) == pytest.approx(expected)
-
-
-def test_coordinate_path_preserves_wrap_equivalent_pan_motor_travel() -> None:
-    points = (PanTiltPointing(-179, 0), PanTiltPointing(181, 0))
-
-    assert great_circle_distance_radians(*points) == 0.0
-    assert pan_tilt_coordinate_path_length_radians(points) == pytest.approx(2 * math.pi)
-
-
-def test_coordinate_pan_motion_at_a_pole_has_zero_spherical_arc() -> None:
-    points = (PanTiltPointing(0, 90), PanTiltPointing(720, 90))
-
-    assert pan_tilt_coordinate_path_length_radians(points) == 0.0
-
-
-def test_coordinate_path_sums_piecewise_linear_segments_and_zero_motion() -> None:
-    start = PanTiltPointing(12.5, -20)
-    middle = PanTiltPointing(80, 25)
-    end = PanTiltPointing(200, -35)
-
-    assert pan_tilt_coordinate_path_length_radians((start, middle, end)) == pytest.approx(
-        pan_tilt_coordinate_path_length_radians((start, middle))
-        + pan_tilt_coordinate_path_length_radians((middle, end))
-    )
-    assert pan_tilt_coordinate_path_length_radians((start, start)) == 0.0
-    assert pan_tilt_coordinate_path_length_radians((start,)) == 0.0
-
-
-def test_coordinate_path_length_scales_t_ref_by_pi_radians() -> None:
-    path = (PanTiltPointing(0, 0), PanTiltPointing(180, 0))
-    path_length = pan_tilt_coordinate_path_length_radians(path)
-
-    assert path_duration_from_reference(path_length, reference_time_seconds=2.5) == pytest.approx(2.5)
-
-
 def test_planner_curve_geometry_matches_independent_dense_sampling_oracle() -> None:
     limits = {
         1: AxisLimits(90.0, 240.0, 1800.0, -400.0, 400.0),
@@ -208,12 +68,8 @@ def test_planner_curve_geometry_matches_independent_dense_sampling_oracle() -> N
         pan_axis=1,
         tilt_axis=2,
     )
-    waypoint_polyline = pan_tilt_coordinate_path_length_radians(
-        tuple(PanTiltPointing(point[1], point[2]) for point in ({1: 0.0, 2: 0.0}, *route))
-    )
 
     assert measured == pytest.approx(independent_oracle, rel=1e-9, abs=1e-10)
-    assert abs(measured - waypoint_polyline) > 1e-3
     t_ref = 4.5
     assert path_duration_from_reference(
         measured,
@@ -236,20 +92,18 @@ def test_planner_curve_length_preserves_multi_turn_motion() -> None:
     assert _path_length_from_planner(planner) == pytest.approx(4 * math.pi, rel=1e-10)
 
 
-def test_planner_curve_length_matches_coordinate_oracle_for_mixed_multi_turn_motion() -> None:
-    start = PanTiltPointing(13.0, -22.0)
-    end = PanTiltPointing(733.0, 428.0)
+def test_planner_curve_length_matches_the_dense_oracle_for_mixed_multi_turn_motion() -> None:
     planner = CoordinatedWaypointPlanner(
         {
             1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
             2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -500.0, 500.0),
         },
-        {1: start.pan_degrees, 2: start.tilt_degrees},
-        [{1: end.pan_degrees, 2: end.tilt_degrees}],
+        {1: 13.0, 2: -22.0},
+        [{1: 733.0, 2: 428.0}],
         requested_duration_seconds=4.0,
     )
 
-    expected = pan_tilt_coordinate_path_length_radians((start, end))
+    expected = _planner_path_length_oracle(planner, pan_axis=1, tilt_axis=2)
     assert _path_length_from_planner(planner) == pytest.approx(expected, rel=1e-9)
 
 
@@ -257,18 +111,18 @@ def test_planner_curve_length_matches_coordinate_oracle_for_mixed_multi_turn_mot
     ("start", "end", "expected"),
     [
         (
-            PanTiltPointing(10.0, 35.0),
-            PanTiltPointing(730.0, 35.0),
+            (10.0, 35.0),
+            (730.0, 35.0),
             math.radians(720.0) * math.cos(math.radians(35.0)),
         ),
         (
-            PanTiltPointing(20.0, -35.0),
-            PanTiltPointing(20.0, 685.0),
+            (20.0, -35.0),
+            (20.0, 685.0),
             math.radians(720.0),
         ),
         (
-            PanTiltPointing(-15.0, math.nextafter(90.0, 0.0)),
-            PanTiltPointing(165.0, math.nextafter(90.0, 0.0)),
+            (-15.0, math.nextafter(90.0, 0.0)),
+            (165.0, math.nextafter(90.0, 0.0)),
             math.radians(180.0)
             * math.cos(math.radians(math.nextafter(90.0, 0.0))),
         ),
@@ -276,8 +130,8 @@ def test_planner_curve_length_matches_coordinate_oracle_for_mixed_multi_turn_mot
     ids=["fixed-tilt-pan-two-turns", "pure-tilt-two-turns", "near-pole-pan"],
 )
 def test_planner_curve_length_matches_analytic_single_axis_paths(
-    start: PanTiltPointing,
-    end: PanTiltPointing,
+    start: tuple[float, float],
+    end: tuple[float, float],
     expected: float,
 ) -> None:
     planner = CoordinatedWaypointPlanner(
@@ -285,8 +139,8 @@ def test_planner_curve_length_matches_analytic_single_axis_paths(
             1: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
             2: AxisLimits(1000.0, 100_000.0, 10_000_000.0, -800.0, 800.0),
         },
-        {1: start.pan_degrees, 2: start.tilt_degrees},
-        [{1: end.pan_degrees, 2: end.tilt_degrees}],
+        {1: start[0], 2: start[1]},
+        [{1: end[0], 2: end[1]}],
     )
 
     actual = _path_length_from_planner(planner)
@@ -363,34 +217,6 @@ def test_planner_normalized_sample_rejects_invalid_progress(progress: object) ->
         planner.sample_normalized(progress)  # type: ignore[arg-type]
 
 
-def test_coordinate_path_is_stable_near_pole_and_over_many_tilt_turns() -> None:
-    near_pole = PanTiltPointing(0, math.nextafter(90.0, 0.0))
-    pan_motion = PanTiltPointing(1, near_pole.tilt_degrees)
-    expected_near_pole = math.radians(1) * math.sin(math.radians(90 - near_pole.tilt_degrees))
-    many_turns = (PanTiltPointing(0, 0), PanTiltPointing(0, 360_000_000))
-
-    assert pan_tilt_coordinate_path_length_radians((near_pole, pan_motion)) == pytest.approx(
-        expected_near_pole, rel=1e-12
-    )
-    assert pan_tilt_coordinate_path_length_radians(many_turns) == pytest.approx(
-        math.radians(360_000_000), rel=1e-12
-    )
-
-
-@pytest.mark.parametrize(
-    "points",
-    [
-        (),
-        (PanTiltPointing(0, 0), object()),
-        (PanTiltPointing(-1e308, 0), PanTiltPointing(1e308, 0)),
-    ],
-    ids=["empty", "invalid-waypoint", "overflowing-coordinate-delta"],
-)
-def test_coordinate_path_rejects_invalid_or_unrepresentable_inputs(points: object) -> None:
-    with pytest.raises(ValueError):
-        pan_tilt_coordinate_path_length_radians(points)  # type: ignore[arg-type]
-
-
 @pytest.mark.parametrize(
     ("distance", "expected"),
     [
@@ -402,29 +228,6 @@ def test_coordinate_path_rejects_invalid_or_unrepresentable_inputs(points: objec
 )
 def test_path_duration_scales_linearly_from_pi_radian_t_ref(distance: float, expected: float) -> None:
     assert path_duration_from_reference(distance, reference_time_seconds=10.0) == pytest.approx(expected)
-
-
-@pytest.mark.parametrize(
-    ("pan", "tilt"),
-    [
-        (math.nan, 0.0),
-        (0.0, math.inf),
-        (-math.inf, 0.0),
-        (True, 0.0),
-        (0.0, "45"),
-        (10**10000, 0.0),
-    ],
-    ids=["pan-nan", "tilt-infinity", "pan-negative-infinity", "boolean", "string", "integer-overflow"],
-)
-def test_pointing_coordinates_require_finite_real_numbers(pan: object, tilt: object) -> None:
-    with pytest.raises(ValueError):
-        PanTiltPointing(pan_degrees=pan, tilt_degrees=tilt)  # type: ignore[arg-type]
-
-
-@pytest.mark.parametrize("points", [(), [], (PanTiltPointing(0, 0), object())])
-def test_path_requires_non_empty_sequence_of_pointing_values(points: object) -> None:
-    with pytest.raises(ValueError):
-        pointing_path_length_radians(points)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize(

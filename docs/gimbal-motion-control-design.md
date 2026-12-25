@@ -1,6 +1,6 @@
 # Pan-Tilt Gimbal 雲台運動控制重構設計
 
-狀態：舊版位置控制工具曾部署至 Lyra；當時記錄的 runtime release 為 `ef0ed95cb6f178fa55c340a638560f3e571ba82fabb8ba9dfff0de940c58e799`。新的姿態研究 session API 與路徑時間壓縮方法見 [`gimbal-motion-phase1-study.md`](./gimbal-motion-phase1-study.md)，已合併但尚未部署。舊 session 與衍生報告已清除；本文件保留控制架構背景，不代表新研究結果。
+狀態：舊版位置控制工具曾部署至 Lyra；當時記錄的 runtime release 為 `ef0ed95cb6f178fa55c340a638560f3e571ba82fabb8ba9dfff0de940c58e799`。本文件保留控制架構背景，不代表 Lyra 目前運行的版本。
 
 ## 結論
 
@@ -48,7 +48,7 @@
 
 ## A→B 單自由度時空規劃
 
-對固定的起點 `A`、終點 `B` 與曲線形狀 `p`，位置參考寫成 `q(t) = A + (B − A) p(t/T)`。速度、加速度與 jerk 上限決定所需時間尺度 `T`；短距離動作可能在到達終點前就必須減速，因此不能把速度 cap 當成實際峰值。每次研究需同時列出路徑時間、規劃峰值、cap 是否達到，以及可取得的馬達或 Encoder 讀回。
+對固定的起點 `A`、終點 `B` 與曲線形狀 `p`，位置參考寫成 `q(t) = A + (B − A) p(t/T)`。速度、加速度與 jerk 上限決定所需時間尺度 `T`；短距離動作可能在到達終點前就必須減速，因此不能把速度 cap 當成實際峰值。每次比較需同時列出路徑時間、規劃峰值、cap 是否達到，以及可取得的馬達或 Encoder 讀回。
 
 單軸 rest-to-rest 沿用七段式 jerk-limited S 曲線。雙軸多點路徑固定使用 waypoint 位置幾何，以共用時間軸穿過每個目標點；Pan、Tilt 各自的速度、加速度、jerk 和位置包絡共同決定時間縮放。中間點若某軸反向，該軸速度會降至零；只有路徑起點與終點要求兩軸都停穩。此法針對已選定的路徑形狀做時間縮放，不宣稱對所有可能路徑幾何作全域最短時間最佳化。
 
@@ -144,24 +144,15 @@ LSM6DS3 預設仍是 52 Hz 觀測，可由操作者切到硬體 FIFO 最高 1660
 - 目前診斷 Encoder 歷史約 5 Hz、IMU observer 52 Hz；這足以暴露慢速掉樣／漂移，不能證明高頻振動已被控制。
 - 本次實機階梯使用 200 Hz；Pan 15°/s 組實測更新率 197.78 Hz、F5 寫入錯誤 0、端點誤差 0.103°，deadline miss 3.37%，0x32 讀回錯誤比例 58.71%。Tilt 15°/s 組實測更新率 195.47 Hz、F5 寫入錯誤 0、端點誤差 0.049°，deadline miss 3.44%，0x32 讀回錯誤比例 74.21%；一次有效讀回為 11 RPM，即 16.5°/s。控制器因此停止 30°/s 後續階梯。Encoder 到位與 F5 寫入通過，但速度讀回的缺口與 cap 超出結果仍需查明；目前不能宣稱高速、振動或噪音驗收通過。原始 session `5bd45fc6-cc78-4720-96d2-9471cd2b9846` 已下載並驗證全部 18 個檔案的 SHA-256。
 
-### Phase 1 工具實作狀態
+### 位置模式的設定與 API
 
 - Pan、Tilt 各有獨立 velocity／acceleration／jerk 與角度包絡設定；透過 `GIMBAL_PAN_MAX_VELOCITY_DPS`、`GIMBAL_PAN_MAX_ACCELERATION_DPS2`、`GIMBAL_PAN_MAX_JERK_DPS3`、`GIMBAL_TILT_MAX_VELOCITY_DPS`、`GIMBAL_TILT_MAX_ACCELERATION_DPS2`、`GIMBAL_TILT_MAX_JERK_DPS3` 程序環境變數覆蓋。速度上限不能超過 960°/s；未設定時，速度默認由驅動器最大 RPM（3000）與齒輪比計算（Pan 約 3093°/s，Tilt 約 4639°/s），加速度與 jerk 默認各為 100,000°/s²、100,000°/s³（測試環境在 conftest.py 緊縮至 15°/s、20°/s²、80°/s³）；Pan 與 Tilt 同一套模型，包絡預設皆由 F5 signed 24-bit 座標推導（Pan 可無限旋轉）。此設定不改變既有 F6 單軸速度模式。
-- F5 速度欄位與 `0x32` 速度讀回以整數馬達 RPM 表示。速度階梯現在使用 1.0 命令比例，避免原 0.97 比例加上向下取整，讓 30°/s 在 Pan 只得到 29°/s、Tilt 只得到 28.5°/s 的人為上限。每組都記錄規劃 cap、F5 RPM 欄位及 `0x32` 讀回；實測峰值要落在 cap ±1°/s 才算達標，30°/s 因此明確要求 29–31°/s。讀回超過 cap+1°/s 會受控停止；峰值未達 cap−1°/s 會記錄結果並繼續後續安全組別。
-- 每級速度 cap 同時是該級的即時上限：安全包絡使用「當級 cap + 1°/s 讀回容差」，不可借用更高速級的全輪上限。15°/s Tilt 若讀到 16.5°/s，超出 16°/s 邊界，必須停止且不進下一級。舊版曾將此結果記為失敗、但仍因 31°/s 全輪安全上限而續跑；此行為已修正。
+- F5 速度欄位與 `0x32` 速度讀回以整數馬達 RPM 表示。
 - 位置迴圈保留 100 Hz 預設，閒置時可選 100／200／500 Hz；它量測每軸 F5 寫入間隔、F5 CAN 寫入耗時、排程 tick、忙碌 tick、missed deadline，另以 10 Hz 的 `0x32` 讀回紀錄驅動器速度。200／500 Hz 是可選的排程目標，尚無本分支實機結果。
 - 路徑請求另須帶 `wait_seconds`（送出者願意等多久，見 [`gimbal-can.md`](gimbal-can.md)）；規劃完才發現已過期就不啟動。
-- `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response/status 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。一般 operator request 不接受 `requested_duration_seconds`，該欄位仍限既有研究 owner 內部使用。
+- `POST /api/motion/position/path` 的 operator start request 為 `{action:"start", waypoints:[{pan_degrees, tilt_degrees}], t_ref_seconds, update_rate_hz}`；服務以兩軸 settled software reference pose 和 unwrapped 目標座標計算單位球座標路徑長 `L`，按 `T_ref × L / π` 將時間尺度交給既有協調 planner。response/status 的 `time_scaling` 診斷包含 `L`、requested duration、planner configured-limit minimum 及兩者比較；requested duration 不是安全時間，也不是實機到位時間。
 - 完全相同的 motor coordinates 回傳 `already_at_target`，不建立零時長 planner；若單位球路徑長為零但 motor coordinates 變動（例如球極純 Pan 旋轉），回傳明確 blocked 原因，不套用替代尺度。`GET /api/motion/position/path/status` 回傳 `capabilities.t_ref_path_scaling`，並附規劃與進度；`POST` 的 `action:"cancel"` 保留既有 payload。`POST /api/motion/position/update-rate` 設閒置更新率；`GET /api/motion/position/speed-trace?axis=1|2` 讀回 `0x32` 速度樣本。F6 單軸操作保持原樣。
 - 更新率與速度上限分開控制。變更 100／200／500 Hz 不會改變 Pan／Tilt 的速度 cap；提高速度 cap 也不會自動提高命令更新率。
-- `tools/reports/position_experiment_report.py` 會先驗證 `SHA256SUMS-FINAL`，再從位置 trace、segment 與 IMU JSONL 重算摘要。它唯讀來源目錄；校驗失敗時不輸出報告。
-
-## Phase 1 姿態研究
-
-- 舊 duration-policy runner（`/api/experiment/motion-duration-study`，先固定路徑比較 100／200／500 Hz，再逐步縮短路徑時間）已退役：base/status/POST 回 `410 Gone`，只保留歷史 session 的 manifest／artifact 唯讀 GET。現行研究入口為 `/api/experiment/phase1-rate-study`。背景流程見 [`gimbal-motion-phase1-study.md`](./gimbal-motion-phase1-study.md)。
-- 每個候選組別都在 session 內保存位置命令、Encoder、驅動器速度讀回、UTC／monotonic 時間戳、組別摘要及 SHA-256。失敗和取消時也保留已取得的資料。
-- 每組結束先確認零速，再停用兩軸 CAN 以降低閒置保持發熱；若停止或卸力讀回失敗，保留 owner 並停止後續研究。
-- 新研究程式已合併，目前尚未部署；實機研究 session 尚未開始。
 
 ### 實機操作備註（F5 定時子程序）
 

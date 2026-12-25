@@ -104,7 +104,6 @@ class SpeedLeaseRegistry:
         *,
         now: float,
         angular_velocity_rad_s: float,
-        lease_seconds: float | None = None,
     ) -> None:
         if isinstance(angular_velocity_rad_s, bool) or not math.isfinite(
             angular_velocity_rad_s
@@ -125,9 +124,7 @@ class SpeedLeaseRegistry:
                 generation=state.generation,
                 angular_velocity_rad_s=angular_velocity_rad_s,
                 speed_rpm=int(speed_rpm),
-                expires_at=now + (self._lease_seconds if lease_seconds is None else lease_seconds)
-                if active
-                else 0.0,
+                expires_at=now + self._lease_seconds if active else 0.0,
                 heartbeat_at=state.heartbeat_at,
                 last_command_at=now,
                 operator_claim=state.operator_claim,
@@ -140,17 +137,6 @@ class SpeedLeaseRegistry:
                 self._axes[axis] = SpeedLease(
                     generation=state.generation,
                 )
-
-
-    def clear_many_if_unchanged(self, expected: dict[int, SpeedLease]) -> bool:
-        """Atomically clear a set only when every lease still matches."""
-        with self._lock:
-            for axis, snapshot in expected.items():
-                if self._require(axis) != snapshot:
-                    return False
-            for axis, snapshot in expected.items():
-                self._axes[axis] = SpeedLease(generation=snapshot.generation)
-            return True
 
     def active_axes(self, *, now: float) -> list[int]:
         with self._lock:

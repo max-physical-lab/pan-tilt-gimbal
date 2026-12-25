@@ -70,7 +70,7 @@ def test_owner_shares_injected_clock_across_tx_deadline_rx_quarantine_and_encode
         owner.close()
 
 
-def test_synchronous_can_read_frames_retain_dispatcher_request_and_receive_times() -> None:
+def test_synchronous_can_read_frames_retain_the_dispatcher_receive_time() -> None:
     clock = FakeMonotonicClock(25.0)
     bus = FakeCanBus()
     owner = CanOwnerRuntime(bus, receive_timeout=0.002, clock=clock)
@@ -96,7 +96,6 @@ def test_synchronous_can_read_frames_retain_dispatcher_request_and_receive_times
         result = response.get(timeout=LONGER_THAN_A_STOP)
         assert isinstance(result, list)
         assert len(result) == 1
-        assert result[0].request_started_at_monotonic == pytest.approx(25.0)
         assert result[0].received_at_monotonic == pytest.approx(25.125)
     finally:
         join(thread)
