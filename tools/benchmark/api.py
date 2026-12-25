@@ -1,7 +1,7 @@
 """HTTP implementation of ``GimbalPort`` for the Lyra control API (standard library only).
 
 Mutating routes need an ``Idempotency-Key`` of the form ``<owner id>.<base36 ms>.<nonce>`` built from
-``/api/status``; this mirrors tools/diagnostics/imu_motion/gimbal_api.py, which stays the reference.
+``/api/status``.
 """
 
 from __future__ import annotations

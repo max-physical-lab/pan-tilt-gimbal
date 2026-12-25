@@ -103,8 +103,6 @@
 
 ### IMU 與 encoder 的移動判讀
 
-- `tools/diagnostics/imu_motion_test.py --observe-only` 是唯讀馬達觀測：短暫設定 LSM6DS3 的陀螺儀／加速度計，取樣時同步讀 Pan encoder，離開時恢復原始 IMU 寄存器；不呼叫馬達控制 API、不切 GPIO17。預設取樣 15 秒，允許 5–45 秒。
-- 判讀只說「encoder 有變化」、「IMU 有活動但 encoder 沒變」或「本次觀測窗未見活動」；不猜是人手、馬達、機構滑動或碰到感測器。觀測開始前已發生、但當時沒有記錄的移動無法回溯。
 - IMU baseline 必須在 encoder 停止且穩定時建立（馬達電源關閉、軸離線期間沒有 encoder 證據，改只用 IMU 靜止判定，含陀螺儀雜訊與重力方向穩定度；電源狀態未知或視窗內曾上電則維持 encoder 條件）；否則標成 baseline 不可靠，不拿積分角度當事實。gyro 的零速偏移會積成角度誤差；加速度計可比較重力方向（傾斜），但不能提供絕對 yaw。LSM6DS3 的 yaw 是 gyro 角速度積分，ST 也指出零速偏移需納入角度誤差，且依賴校正／積分方法。[ST 對 LSM6DS3 yaw 與零速偏移的說明](https://community.st.com/mems-sensors-48/accuracy-of-yaw-angle-can-be-obtained-using-lsm6ds3-60724)
 - IMU 未啟動或讀值過期時，不得把重複暫存值稱為「IMU 穩定」；若要調查更早的異常，必須事前有連續取樣紀錄。
 
