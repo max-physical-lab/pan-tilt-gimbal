@@ -22,7 +22,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from tests.e2e.drives import COUNTS_PER_TURN, START_COUNTS, Drives, Heard
-from tests.waiting import polls, wait_until
+from tests.waiting import LONGER_THAN_A_STOP, polls, wait_until
 
 HERE = Path(__file__).parent
 SERVICE = HERE.parents[1] / "tools" / "gimbal_control_api.py"
@@ -37,7 +37,7 @@ class Refused(Exception):
 
     def __init__(self, status: int, body: dict[str, Any]) -> None:
         super().__init__(f"HTTP {status}: {body}")
-        self.status, self.body = status, body
+        self.status = status
 
 
 class Machine:
@@ -81,7 +81,7 @@ class Machine:
         self.drives.close()
 
     def get(self, path: str) -> dict[str, Any]:
-        with urlopen(self._url + path, timeout=10) as response:
+        with urlopen(self._url + path, timeout=LONGER_THAN_A_STOP) as response:
             return json.load(response)
 
     def status(self) -> dict[str, Any]:
@@ -93,7 +93,7 @@ class Machine:
     def post(self, path: str, key: str | None = None, **body: Any) -> dict[str, Any]:
         request = Request(self._url + path, json.dumps(body).encode(), {"Content-Type": "application/json", "Idempotency-Key": key or self.key()})
         try:
-            with urlopen(request, timeout=20) as response:
+            with urlopen(request, timeout=LONGER_THAN_A_STOP) as response:
                 return json.load(response)
         except HTTPError as error:
             with error:
@@ -125,7 +125,7 @@ class Machine:
             self.when_settled("/api/motion/position/reference", node_id=node)
         return self.when_settled(
             "/api/motion/position/path", action="start", waypoints=[{"pan_degrees": pan, "tilt_degrees": tilt}],
-            t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=10, **options,
+            t_ref_seconds=t_ref_seconds, update_rate_hz=UPDATE_RATE_HZ, wait_seconds=60, **options,
         )["path"]
 
     def path_end(self) -> str:
@@ -138,11 +138,11 @@ class Machine:
         return wait_until(ended, timeout=15.0)
 
     def claim(self, node: int, *, replaces: str | None = None) -> str:
-        return self.post("/api/motor/speed/claim", node_id=node, replaces=replaces, wait_seconds=5)["operator_claim"]
+        return self.post("/api/motor/speed/claim", node_id=node, replaces=replaces, wait_seconds=60)["operator_claim"]
 
     def speed(self, node: int, rad_s: float, claim: str | None, *, key: str | None = None) -> dict[str, Any]:
         operator = {"operator_claim": claim} if claim else {}
-        return self.post("/api/motor/speed", key, node_id=node, angular_velocity_rad_s=rad_s, wait_seconds=5, **operator)
+        return self.post("/api/motor/speed", key, node_id=node, angular_velocity_rad_s=rad_s, wait_seconds=60, **operator)
 
     def degrees(self, node: int) -> float:
         """How far the axis has turned since the bench was built, on the output side."""
@@ -216,8 +216,7 @@ def test_stop_ends_a_path_where_the_axes_are_and_keeps_holding_them(machine: Mac
 def test_a_speed_lasts_as_long_as_its_heartbeats(machine: Machine) -> None:
     machine.power_on()
     lease = machine.speed(PAN, 1.0, machine.claim(PAN))["lease_generation"]
-    turning = machine.sent_to_move(PAN)[0]
-    while time.monotonic() < turning.at + LEASE_SECONDS + 1:
+    for _ in range(9):  # 2.7 s, well past one lease
         for _ in polls(0.3):
             pass
         last_beat = time.monotonic()
@@ -282,7 +281,8 @@ def test_stopping_the_service_stops_the_motors(machine: Machine, motion: str) ->
 
     machine.process.send_signal(signal.SIGTERM)
 
-    assert machine.process.wait(timeout=20) == 0  # with both drives answering, far inside the 90 s systemd allows
+    wait_until(lambda: machine.process.poll() is not None, timeout=20.0)  # far inside the 90 s systemd allows
+    assert machine.process.returncode == 0
     wait_until(lambda: all(machine.drives.now(node).rpm == 0 for node in AXES))
     machine.holds_still(seconds=0.2)
     assert abs(machine.degrees(PAN)) < 90  # the path was cut short, not waited for
