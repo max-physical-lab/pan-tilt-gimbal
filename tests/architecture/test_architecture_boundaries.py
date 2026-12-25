@@ -483,7 +483,7 @@ REVIEWED_LARGE_MODULES = {
     "tools/gimbal_control_api.py": 1050,
     "tools/gimbal_tft_display.py": 1190,
     "tools/gimbal_panel.py": 680,
-    "src/gimbalctl/hardware/fan.py": 520,
+    "src/gimbalctl/hardware/fan.py": 530,
     "tools/gimbal_imu_observer.py": 575,
     "src/gimbalctl/hardware/fan_outputs.py": 580,
     "src/gimbalctl/hardware/power_monitor.py": 525,

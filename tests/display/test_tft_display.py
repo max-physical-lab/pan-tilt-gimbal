@@ -325,7 +325,9 @@ def test_live_snapshot_uses_fresh_motor_fan_imu_and_health_data(tmp_path) -> Non
     assert snapshot["fan_output_error"] is False
     assert snapshot["fan_over_target"] is False
     assert snapshot["axes"]["1"]["encoder_cumulative_degrees"] == 21.5
-    assert snapshot["imu"]["fresh"] is True
+    # (the attitude comes from the sample stream: test_imu_baseline_contract.py)
+    assert snapshot["imu"]["observer_fresh"] is True
+    assert snapshot["imu"]["metrics"] == {"gyro_tilt_change_peak_dps": 1.2}
     assert snapshot["imu"]["baseline_valid"] is True
     assert snapshot["tailscale"] is True
     assert snapshot["undervoltage"] is False
@@ -423,7 +425,8 @@ def test_stale_sources_do_not_present_old_values_as_live(tmp_path) -> None:
     assert snapshot["fan_failsafe"] is None
     assert snapshot["fan_output_error"] is None
     assert snapshot["fan_over_target"] is None
-    assert snapshot["imu"]["fresh"] is False
+    assert snapshot["imu"]["observer_fresh"] is False
+    assert snapshot["imu"]["baseline_valid"] is False
     assert snapshot["tailscale"] is None
 
 
